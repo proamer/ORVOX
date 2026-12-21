@@ -55,7 +55,8 @@ Dead code *you* wrote is copied through verbatim rather than guessed at.
 ## Deliberate limits
 
 Route paths, schemas, middleware, and hooks must be top-level literal
-declarations, and handlers must be inline function expressions. The compiler
+declarations, and handlers must be function expressions — inline, or held by a
+`const` in this file or one it imports. The compiler
 refuses what it cannot read statically instead of guessing — that refusal is the
 feature.
 

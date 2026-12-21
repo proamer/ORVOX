@@ -3,15 +3,22 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, relative, resolve } from "node:path";
 import ts from "typescript";
 import {
+  bindingNames,
+  createModules,
+  declaredNames,
+  type ModuleReader,
+  type Modules,
+} from "./modules.ts";
+import {
   emitStringMapValidation,
   emitValidation,
   parseSchemaExpression,
   schemaToOpenAPI,
   schemaToTypeText,
-  schemaNamespaces,
-  topLevelInitializers,
   type SchemaIR,
 } from "./schema.ts";
+
+export type { ModuleReader } from "./modules.ts";
 
 export type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 export type ResponseMode =
@@ -524,116 +531,6 @@ const findAppName = (sourceFile: ts.SourceFile) => {
   );
 };
 
-const middlewareBuilders = (sourceFile: ts.SourceFile) => {
-  const builders = new Map<string, "header" | "guard" | "derive">();
-  for (const statement of sourceFile.statements) {
-    if (
-      !ts.isImportDeclaration(statement) ||
-      !ts.isStringLiteral(statement.moduleSpecifier) ||
-      statement.moduleSpecifier.text !== "@orvox/core"
-    ) continue;
-    const bindings = statement.importClause?.namedBindings;
-    if (!bindings || !ts.isNamedImports(bindings)) continue;
-    for (const element of bindings.elements) {
-      const imported = (element.propertyName ?? element.name).text;
-      if (imported === "header" || imported === "guard" || imported === "derive") {
-        builders.set(element.name.text, imported);
-      }
-    }
-  }
-  return builders;
-};
-
-export type ModuleReader = (specifier: string, fromPath: string) =>
-  { path: string; text: string } | undefined;
-
-type ModuleContext = {
-  namespaces: Set<string>;
-  builders: Map<string, "header" | "guard" | "derive">;
-  declarations: Map<string, ts.Expression>;
-  /** Type aliases declared in imported modules, so a `type X = Infer<...>` can be brought over. */
-  typeAliases: Map<string, ts.TypeAliasDeclaration>;
-  /** Bindings that came from a relative import the reader could not open. */
-  unresolved: Map<string, string>;
-};
-
-/**
- * Declarations reachable from the entry, following relative imports.
- *
- * Schemas and middleware are consumed at build time, so pulling their
- * expressions across a module boundary costs nothing at runtime -- which is what
- * lets an app keep its schemas in schemas.ts instead of one enormous entry file.
- * The entry's own declarations win any name collision.
- */
-const collectModuleContext = (
-  entry: ts.SourceFile,
-  read: ModuleReader | undefined,
-): ModuleContext => {
-  const context: ModuleContext = {
-    namespaces: new Set(schemaNamespaces(entry)),
-    builders: new Map(middlewareBuilders(entry)),
-    declarations: new Map(topLevelInitializers(entry)),
-    typeAliases: new Map(),
-    unresolved: new Map(),
-  };
-  if (!read) return context;
-
-  const seen = new Set<string>([entry.fileName]);
-  const queue: ts.SourceFile[] = [entry];
-  while (queue.length) {
-    const file = queue.shift()!;
-    for (const statement of file.statements) {
-      if (
-        !ts.isImportDeclaration(statement) ||
-        !ts.isStringLiteral(statement.moduleSpecifier) ||
-        !statement.moduleSpecifier.text.startsWith(".")
-      ) continue;
-      const specifier = statement.moduleSpecifier.text;
-      const bindings = statement.importClause?.namedBindings;
-      const named = bindings && ts.isNamedImports(bindings) ? bindings.elements : [];
-      const source = read(specifier, file.fileName);
-      if (!source) {
-        for (const element of named) context.unresolved.set(element.name.text, specifier);
-        continue;
-      }
-      if (!seen.has(source.path)) {
-        seen.add(source.path);
-        const imported = ts.createSourceFile(
-          source.path,
-          source.text,
-          ts.ScriptTarget.Latest,
-          true,
-          ts.ScriptKind.TS,
-        );
-        queue.push(imported);
-        for (const name of schemaNamespaces(imported)) context.namespaces.add(name);
-        for (const [name, kind] of middlewareBuilders(imported)) {
-          if (!context.builders.has(name)) context.builders.set(name, kind);
-        }
-        for (const statement of imported.statements) {
-          if (ts.isTypeAliasDeclaration(statement) && !context.typeAliases.has(statement.name.text)) {
-            context.typeAliases.set(statement.name.text, statement);
-          }
-        }
-        const locals = topLevelInitializers(imported);
-        for (const [name, initializer] of locals) {
-          if (!context.declarations.has(name)) context.declarations.set(name, initializer);
-        }
-        // `import { A as B }` has to reach the same declaration under B.
-        for (const element of named) {
-          const exported = (element.propertyName ?? element.name).text;
-          const initializer = locals.get(exported);
-          if (initializer && !context.declarations.has(element.name.text)) {
-            context.declarations.set(element.name.text, initializer);
-          }
-        }
-      }
-    }
-  }
-  return context;
-};
-
-
 const deriveKeys = (handler: HandlerNode) => {
   let output: ts.Expression | undefined;
   if (!ts.isBlock(handler.body)) output = unwrap(handler.body);
@@ -670,37 +567,31 @@ const deriveKeys = (handler: HandlerNode) => {
 
 const parseMiddleware = (
   input: ts.Expression,
-  builders: ReadonlyMap<string, "header" | "guard" | "derive">,
-  declarations: ReadonlyMap<string, ts.Expression>,
+  modules: Modules,
   usedDeclarations: Set<string>,
-  resolving = new Set<string>(),
+  resolving = new Set<ts.Node>(),
 ): CompiledMiddleware => {
   input = unwrap(input);
-  if (ts.isIdentifier(input)) {
-    const initializer = declarations.get(input.text);
+  if (modules.isReference(input)) {
+    const name = input.getText();
+    const initializer = modules.initializer(input);
     if (!initializer) {
       throw new CompileError(
         "ORVOX_STATIC_MIDDLEWARE_REQUIRED",
-        `Middleware "${input.text}" must be a top-level const.`,
+        `Middleware "${name}" must be a top-level const.`,
       );
     }
-    if (resolving.has(input.text)) {
-      throw new CompileError("ORVOX_MIDDLEWARE_CYCLE", `Middleware "${input.text}" references itself.`);
+    if (resolving.has(initializer)) {
+      throw new CompileError("ORVOX_MIDDLEWARE_CYCLE", `Middleware "${name}" references itself.`);
     }
-    usedDeclarations.add(input.text);
-    resolving.add(input.text);
-    const middleware = parseMiddleware(initializer, builders, declarations, usedDeclarations, resolving);
-    resolving.delete(input.text);
+    if (input.getSourceFile() === modules.entry) usedDeclarations.add(name);
+    resolving.add(initializer);
+    const middleware = parseMiddleware(initializer, modules, usedDeclarations, resolving);
+    resolving.delete(initializer);
     return middleware;
   }
-  if (!ts.isCallExpression(input) || !ts.isIdentifier(input.expression)) {
-    throw new CompileError(
-      "ORVOX_STATIC_MIDDLEWARE_REQUIRED",
-      "Middleware must use an imported header(), guard(), or derive() builder.",
-    );
-  }
-  const kind = builders.get(input.expression.text);
-  if (!kind) {
+  const kind = ts.isCallExpression(input) ? modules.orvoxExport(input.expression) : undefined;
+  if (!ts.isCallExpression(input) || (kind !== "header" && kind !== "guard" && kind !== "derive")) {
     throw new CompileError(
       "ORVOX_STATIC_MIDDLEWARE_REQUIRED",
       "Middleware must use an imported header(), guard(), or derive() builder.",
@@ -738,16 +629,15 @@ const parseMiddleware = (
 
 const parseMiddlewareInput = (
   input: ts.Expression | undefined,
-  builders: ReadonlyMap<string, "header" | "guard" | "derive">,
-  declarations: ReadonlyMap<string, ts.Expression>,
+  modules: Modules,
   usedDeclarations: Set<string>,
 ) => {
   if (!input) return [];
   input = unwrap(input);
-  if (ts.isIdentifier(input)) {
-    const initializer = declarations.get(input.text);
+  if (modules.isReference(input)) {
+    const initializer = modules.initializer(input);
     if (initializer && ts.isArrayLiteralExpression(unwrap(initializer))) {
-      usedDeclarations.add(input.text);
+      if (input.getSourceFile() === modules.entry) usedDeclarations.add(input.getText());
       input = unwrap(initializer);
     }
   }
@@ -763,7 +653,7 @@ const parseMiddlewareInput = (
       })
     : [input];
   return expressions.map(expression =>
-    parseMiddleware(expression, builders, declarations, usedDeclarations),
+    parseMiddleware(expression, modules, usedDeclarations),
   );
 };
 
@@ -822,18 +712,18 @@ const parseRoutes = (
   sourceFile: ts.SourceFile,
   appName: string,
   warnings: AnalysisWarning[],
-  modules: ModuleContext,
+  modules: Modules,
 ) => {
-  const { namespaces, declarations, unresolved } = modules;
   /** Follows a top-level const to the literal it holds, so paths and prefixes can be shared. */
   const literalFrom = (node: ts.Expression | undefined, code: string, message: string) => {
-    const resolved = node && ts.isIdentifier(unwrap(node))
-      ? declarations.get((unwrap(node) as ts.Identifier).text) ?? node
-      : node;
+    const resolved = node && (modules.initializer(unwrap(node)) ?? node);
     return literalText(resolved && unwrap(resolved), code, message);
   };
   const usedSchemas = new Set<string>();
-  const builders = modules.builders;
+  const parseSchema = (input: ts.Expression) =>
+    parseSchemaExpression(input, modules, usedSchemas, (code, message) => {
+      throw new CompileError(code, message);
+    });
   const usedMiddleware = new Set<string>();
   const addGroup = (
     call: ts.CallExpression,
@@ -877,7 +767,7 @@ const parseRoutes = (
     // ancestors declared, then its own.
     const groupMiddleware = [
       ...parentMiddleware,
-      ...parseMiddlewareInput(groupUse, builders, declarations, usedMiddleware),
+      ...parseMiddlewareInput(groupUse, modules, usedMiddleware),
     ];
     const directGroupCalls = new Set<ts.CallExpression>();
     for (const groupStatement of configure.body.statements) {
@@ -996,27 +886,11 @@ const parseRoutes = (
       handler = properties.get("handler");
       const bodySchema = properties.get("body");
       if (bodySchema) {
-        schema = parseSchemaExpression(
-          bodySchema,
-          namespaces,
-          declarations,
-          usedSchemas,
-          (code, message) => {
-            throw new CompileError(code, message);
-          },
-        );
+        schema = parseSchema(bodySchema);
       }
       const queryOption = properties.get("query");
       if (queryOption) {
-        querySchema = parseSchemaExpression(
-          queryOption,
-          namespaces,
-          declarations,
-          usedSchemas,
-          (code, message) => {
-            throw new CompileError(code, message);
-          },
-        );
+        querySchema = parseSchema(queryOption);
         if (querySchema.kind !== "object") {
           throw new CompileError("ORVOX_ROUTE_OPTION", "A query schema must be t.object().");
         }
@@ -1031,15 +905,7 @@ const parseRoutes = (
       }
       const paramsOption = properties.get("params");
       if (paramsOption) {
-        paramsSchema = parseSchemaExpression(
-          paramsOption,
-          namespaces,
-          declarations,
-          usedSchemas,
-          (code, message) => {
-            throw new CompileError(code, message);
-          },
-        );
+        paramsSchema = parseSchema(paramsOption);
         if (paramsSchema.kind !== "object") {
           throw new CompileError("ORVOX_ROUTE_OPTION", "A params schema must be t.object().");
         }
@@ -1069,29 +935,21 @@ const parseRoutes = (
       }
       const responseOption = properties.get("response");
       if (responseOption) {
-        responseSchema = parseSchemaExpression(
-          responseOption,
-          namespaces,
-          declarations,
-          usedSchemas,
-          (code, message) => {
-            throw new CompileError(code, message);
-          },
-        );
+        responseSchema = parseSchema(responseOption);
       }
       routeMiddleware = parseMiddlewareInput(
         properties.get("use"),
-        builders,
-        declarations,
+        modules,
         usedMiddleware,
       );
     }
     // A handler named by a top-level const is still statically readable: resolve
     // it the way schemas and middleware already resolve, and let the declaration
     // be erased once its body has been inlined.
-    if (handler && ts.isIdentifier(unwrap(handler))) {
-      const name = (unwrap(handler) as ts.Identifier).text;
-      const initializer = declarations.get(name);
+    const reference = handler && unwrap(handler);
+    if (reference && modules.isReference(reference)) {
+      const name = reference.getText();
+      const initializer = modules.initializer(reference);
       if (!initializer) {
         throw new CompileError(
           "ORVOX_INLINE_HANDLER_REQUIRED",
@@ -1104,7 +962,7 @@ const parseRoutes = (
           `Route handler "${name}" must hold an arrow or function expression.`,
         );
       }
-      usedSchemas.add(name);
+      if (reference.getSourceFile() === modules.entry) usedSchemas.add(name);
       handler = unwrap(initializer);
     }
     if (!isHandler(handler)) {
@@ -1209,7 +1067,7 @@ const parseRoutes = (
       }
       globalMiddleware = [
         ...globalMiddleware,
-        ...parseMiddlewareInput(call.arguments[0], builders, declarations, usedMiddleware),
+        ...parseMiddlewareInput(call.arguments[0], modules, usedMiddleware),
       ];
       continue;
     }
@@ -1254,7 +1112,6 @@ const parseRoutes = (
     routes,
     globalHeaders,
     usedSchemas: new Set([...usedSchemas, ...usedMiddleware]),
-    schemaNames: new Set(usedSchemas),
   };
 };
 
@@ -1474,23 +1331,6 @@ const rewriteRelativeModule = (
 };
 
 /**
- * Identifiers that actually name a binding. An identifier in a name position --
- * `{ caller: 1 }`, `row.caller`, `{ caller: local }` -- is not one, and counting
- * it retains any declaration that happens to share the name. That kept every
- * `const caller = derive(() => ({ caller }))`, which is how derive is naturally
- * written, and dragged @orvox/core into the deployed file with it.
- */
-const bindingNames = (name: ts.BindingName, into: Set<string>) => {
-  if (ts.isIdentifier(name)) {
-    into.add(name.text);
-    return;
-  }
-  for (const element of name.elements) {
-    if (ts.isBindingElement(element)) bindingNames(element.name, into);
-  }
-};
-
-/**
  * Free identifiers -- the ones that could name a top-level declaration.
  *
  * Two things it has to see past. A name position (`{ caller: 1 }`, `row.caller`)
@@ -1535,6 +1375,9 @@ const expandInferText = (text: string, schemaTypes: ReadonlyMap<string, string>)
   }
   return result;
 };
+
+/** The types a file's own `Infer<typeof X>` expressions expand to, by schema name. */
+type SchemaTypes = (file: ts.SourceFile) => ReadonlyMap<string, string>;
 
 /** Like referencedNames, but it never descends into a type. */
 const valueReferencedNames = (nodes: readonly ts.Node[]) => {
@@ -1603,6 +1446,7 @@ const referencedNames = (
     if (ts.isFunctionLike(node)) {
       const inner = new Set(bound);
       for (const parameter of node.parameters) bindingNames(parameter.name, inner);
+      for (const parameter of node.typeParameters ?? []) inner.add(parameter.name.text);
       if ("body" in node && node.body) {
         for (const statement of ts.isBlock(node.body) ? node.body.statements : []) {
           if (!ts.isVariableStatement(statement)) continue;
@@ -1613,7 +1457,10 @@ const referencedNames = (
       }
       for (const parameter of node.parameters) {
         if (parameter.initializer) visit(parameter.initializer, bound);
+        // `(row: Row): Task` names two types the output has to be able to say
+        if (parameter.type) visit(parameter.type, inner);
       }
+      if (node.type) visit(node.type, inner);
       if ("body" in node && node.body) visit(node.body, inner);
       return;
     }
@@ -1630,10 +1477,30 @@ const referencedNames = (
   return names;
 };
 
-const isCompilerImport = (statement: ts.Statement): statement is ts.ImportDeclaration =>
-  ts.isImportDeclaration(statement) &&
-  ts.isStringLiteral(statement.moduleSpecifier) &&
-  ["@orvox/core", "@orvox/schema"].includes(statement.moduleSpecifier.text);
+/** The local names an import introduces, and how each one is spelled. */
+const importedBindings = (statement: ts.ImportDeclaration) => {
+  const clause = statement.importClause;
+  if (!clause) return [];
+  const typeOnly = clause.phaseModifier === ts.SyntaxKind.TypeKeyword;
+  const result: Array<{ name: string; text: string; named: boolean; typeOnly: boolean }> = [];
+  if (clause.name) {
+    result.push({ name: clause.name.text, text: clause.name.text, named: false, typeOnly });
+  }
+  const bindings = clause.namedBindings;
+  if (bindings && ts.isNamespaceImport(bindings)) {
+    result.push({ name: bindings.name.text, text: `* as ${bindings.name.text}`, named: false, typeOnly });
+  } else if (bindings) {
+    for (const element of bindings.elements) {
+      result.push({
+        name: element.name.text,
+        text: `${element.propertyName ? `${element.propertyName.text} as ` : ""}${element.name.text}`,
+        named: true,
+        typeOnly: typeOnly || element.isTypeOnly,
+      });
+    }
+  }
+  return result;
+};
 
 const isAppDslStatement = (statement: ts.Statement, appName: string) =>
   ts.isExpressionStatement(statement) &&
@@ -1652,9 +1519,10 @@ const retainedSource = (
   outputPath: string,
   usedSchemas: ReadonlySet<string>,
   printedNodes: readonly ts.Node[],
-  schemaTypes: ReadonlyMap<string, string> = new Map(),
-  foreignTypes: ReadonlyMap<string, ts.TypeAliasDeclaration> = new Map(),
+  modules: Modules,
+  typesIn: SchemaTypes,
 ) => {
+  const schemaTypes = typesIn(sourceFile);
   const printer = ts.createPrinter({ newLine: ts.NewLineKind.LineFeed });
   const print = (statement: ts.Statement) =>
     expandInferText(
@@ -1671,7 +1539,9 @@ const retainedSource = (
   // Compiled schema and middleware declarations disappear into the generated
   // checks, but only when nothing that survives compilation still names them.
   const compiled = new Map<string, ts.VariableDeclaration>();
-  const roots: ts.Node[] = [...printedNodes];
+  // A node inlined from another module names that module's declarations, so it
+  // has no say in what the entry keeps.
+  const roots: ts.Node[] = printedNodes.filter(node => ownerFile(node, sourceFile) === sourceFile);
   for (const statement of body) {
     // An import naming X is not a use of X. Counting it made every import
     // justify itself, so nothing could ever be narrowed away.
@@ -1689,25 +1559,53 @@ const retainedSource = (
   }
   const references = referencedNames(roots, new Set(schemaTypes.keys()));
 
+  // Names the output will hold, and which declaration each one stands for. The
+  // output is one flat file, so a second meaning for a name has nowhere to go.
+  const claims = new Map<string, { origin: string; file: string; release?: () => void }>();
+  const originOf = (file: ts.SourceFile, name: string) => {
+    const origin = modules.lookup(file, name);
+    if (origin?.kind === "value") return `${origin.file.fileName}#${origin.name}`;
+    if (origin?.kind === "external") return `${origin.from}#${origin.name}`;
+    return `${origin?.kind === "module" ? origin.file.fileName : file.fileName}#${origin ? "*" : name}`;
+  };
+
+  // A type alias from another module is written out rather than imported: the
+  // module it came from has its own dependencies, and this file does not need them.
+  // ponytail: two modules' same-named aliases keep the first; types are erased
+  // before the file runs, so the cost is a type error, never a wrong answer.
   const hoistedTypes: string[] = [];
   const hoistedTypeNames = new Set<string>();
-  // A schema const and the type named after it share a name by convention, so
-  // the const being compiled away is exactly when the type has to come over.
   const entryTypeNames = new Set(
     body.filter(ts.isTypeAliasDeclaration).map(statement => statement.name.text),
   );
-  const valueReferences = valueReferencedNames(roots);
-  for (const [name, alias] of foreignTypes) {
-    // Only when nothing still uses the name as a value: otherwise the schema
-    // const is genuinely needed and the import has to stay.
-    if (!references.has(name) || valueReferences.has(name) || entryTypeNames.has(name)) continue;
-    hoistedTypes.push(expandInferText(
-      printer.printNode(ts.EmitHint.Unspecified, alias, alias.getSourceFile()),
-      schemaTypes,
-    ));
+  const hoistType = (name: string, file: ts.SourceFile): boolean => {
+    if (hoistedTypeNames.has(name)) return true;
+    const origin = modules.lookup(file, name, "type");
+    if (
+      origin?.kind !== "type" ||
+      origin.file === sourceFile ||
+      origin.name !== name ||
+      entryTypeNames.has(name)
+    ) return false;
+    // already imported as a value, and that import brings the type along
+    if (claims.get(name)?.origin === originOf(file, name)) return true;
     hoistedTypeNames.add(name);
-    // taken over here, so it no longer keeps the schema const or the import alive
-    references.delete(name);
+    const types = typesIn(origin.file);
+    hoistedTypes.push(expandInferText(
+      printer.printNode(ts.EmitHint.Unspecified, origin.alias, origin.file),
+      types,
+    ));
+    for (const inner of referencedNames([origin.alias], new Set(types.keys()))) {
+      hoistType(inner, origin.file);
+    }
+    return true;
+  };
+  // A schema const and the type named after it share a name by convention, so
+  // the const being compiled away is exactly when the type has to come over --
+  // and only when nothing still uses the name as a value.
+  const valueReferences = valueReferencedNames(roots);
+  for (const name of [...references]) {
+    if (!valueReferences.has(name) && hoistType(name, sourceFile)) references.delete(name);
   }
 
   const retained = new Set<string>();
@@ -1722,118 +1620,118 @@ const retainedSource = (
       }
     }
   }
-  // A type alias imported from another module, once its Infer is expanded, has
-  // no reason to keep the import alive -- so it is written out here and the name
-  // stops counting as imported.
 
   const dropped = (name: string) =>
     name === appName || (usedSchemas.has(name) && !retained.has(name));
+
+  // Entry imports that were type-only until an inlined handler needed the value.
+  const upgraded = new Set<string>();
+  const claimEntry = (name: string, release?: () => void) =>
+    claims.set(name, {
+      origin: originOf(sourceFile, name),
+      file: sourceFile.fileName,
+      ...(release ? { release } : {}),
+    });
+  for (const statement of body) {
+    for (const name of declaredNames(statement)) if (!dropped(name)) claimEntry(name);
+    if (!ts.isImportDeclaration(statement)) continue;
+    for (const { name, typeOnly } of importedBindings(statement)) {
+      if (references.has(name)) claimEntry(name, typeOnly ? () => upgraded.add(name) : undefined);
+    }
+  }
 
   // Handlers and middleware inlined from another module leave their file behind,
   // but not the helpers they call. Those have to come with them or the output
   // references names it never declares -- which only shows up as a 500.
   const hoisted: string[] = [];
-  const hoistedStatements: ts.Statement[] = [];
   const hoistedImports = new Map<string, Map<string, string>>();
-  const provenance = new Map<string, string>();
-  const foreign = new Map<ts.SourceFile, Set<string>>();
+  const hoistedBindings: string[] = [];
+  const foreign = new Map<ts.SourceFile, ts.Node[]>();
   for (const node of printedNodes) {
     const owner = ownerFile(node, sourceFile);
-    if (owner === sourceFile) continue;
-    const needed = foreign.get(owner) ?? new Set<string>();
-    for (const name of referencedNames([node])) needed.add(name);
-    foreign.set(owner, needed);
+    if (owner !== sourceFile) foreign.set(owner, [...(foreign.get(owner) ?? []), node]);
   }
-  for (const [file, needed] of foreign) {
+  for (const [file, nodes] of foreign) {
+    const types = typesIn(file);
+    const expandable = new Set(types.keys());
     const provides = new Map<string, ts.Statement>();
     for (const statement of file.statements) {
-      if (ts.isVariableStatement(statement)) {
-        for (const declaration of statement.declarationList.declarations) {
-          if (ts.isIdentifier(declaration.name)) provides.set(declaration.name.text, statement);
-        }
-      } else if (
-        (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) &&
-        statement.name
-      ) {
-        provides.set(statement.name.text, statement);
-      } else if (ts.isImportDeclaration(statement)) {
-        const bindings = statement.importClause?.namedBindings;
-        if (bindings && ts.isNamedImports(bindings)) {
-          for (const element of bindings.elements) provides.set(element.name.text, statement);
-        }
-        const name = statement.importClause?.name;
-        if (name) provides.set(name.text, statement);
-      }
+      for (const name of declaredNames(statement)) provides.set(name, statement);
+      if (!ts.isImportDeclaration(statement)) continue;
+      for (const { name } of importedBindings(statement)) provides.set(name, statement);
     }
+
     const take = new Set<ts.Statement>();
-    const queue = [...needed];
-    const visited = new Set<string>();
-    while (queue.length) {
-      const name = queue.shift()!;
-      if (visited.has(name)) continue;
-      visited.add(name);
-      const statement = provides.get(name);
-      if (!statement || take.has(statement)) continue;
-      const owner = provenance.get(name);
-      if (owner && owner !== file.fileName) {
+    const claim = (name: string, release?: () => void) => {
+      const origin = originOf(file, name);
+      const existing = claims.get(name);
+      if (existing && existing.origin !== origin) {
         throw new CompileError(
           "ORVOX_STATIC_DSL_REQUIRED",
-          `"${name}" is declared in both ${owner} and ${file.fileName}; the inlined code cannot say which one it meant.`,
+          `"${name}" is declared in both ${existing.file} and ${file.fileName}; the inlined code cannot say which one it meant. Rename one of them.`,
         );
       }
-      provenance.set(name, file.fileName);
-      take.add(statement);
-      for (const reference of referencedNames([statement])) queue.push(reference);
-    }
+      // Already there -- unless what is there is a type and this is not.
+      if (existing && (!existing.release || release)) return false;
+      existing?.release?.();
+      claims.set(name, { origin, file: file.fileName, ...(release ? { release } : {}) });
+      return true;
+    };
+    const visited = new Set<string>();
+    const need = (node: ts.Node) => {
+      const values = valueReferencedNames([node]);
+      for (const name of referencedNames([node], expandable)) {
+        const key = `${values.has(name)}:${name}`;
+        if (visited.has(key)) continue;
+        visited.add(key);
+        // `present(row: Row): Task` names two types the output has to spell out
+        if (!values.has(name) && hoistType(name, file)) continue;
+        const statement = provides.get(name);
+        if (!statement || take.has(statement)) continue;
+        if (!ts.isImportDeclaration(statement)) {
+          const names = [...declaredNames(statement)];
+          // the same declaration may already have arrived through someone's import
+          if (!names.map(item => claim(item)).includes(true)) continue;
+          take.add(statement);
+          need(statement);
+          continue;
+        }
+        const rewritten = rewriteRelativeModule(statement, file.fileName, outputPath) as ts.ImportDeclaration;
+        const source = JSON.stringify((rewritten.moduleSpecifier as ts.StringLiteral).text);
+        const binding = importedBindings(statement).find(item => item.name === name)!;
+        if (!binding.named) {
+          const attributes = statement.attributes
+            ? ` ${printer.printNode(ts.EmitHint.Unspecified, statement.attributes, file)}`
+            : "";
+          if (claim(name)) {
+            hoistedBindings.push(`import ${binding.typeOnly ? "type " : ""}${binding.text} from ${source}${attributes};`);
+          }
+          continue;
+        }
+        // Collected rather than printed: two modules asking for the same binding
+        // would otherwise emit it twice, and a duplicate import binding is a
+        // syntax error.
+        const names = hoistedImports.get(source) ?? new Map<string, string>();
+        if (!claim(name, binding.typeOnly ? () => names.delete(name) : undefined)) continue;
+        names.set(name, `${binding.typeOnly ? "type " : ""}${binding.text}`);
+        hoistedImports.set(source, names);
+      }
+    };
+    for (const node of nodes) need(node);
     for (const statement of file.statements) {
       if (!take.has(statement)) continue;
-      const rewritten = rewriteRelativeModule(statement, file.fileName, outputPath);
-      // Imports are collected rather than printed: two modules asking for the
-      // same binding would otherwise emit it twice, and a duplicate import
-      // binding is a syntax error.
-      if (
-        ts.isImportDeclaration(rewritten) &&
-        ts.isStringLiteral(rewritten.moduleSpecifier) &&
-        rewritten.importClause?.namedBindings &&
-        ts.isNamedImports(rewritten.importClause.namedBindings)
-      ) {
-        const specifier = rewritten.moduleSpecifier.text;
-        const names = hoistedImports.get(specifier) ?? new Map<string, string>();
-        for (const element of rewritten.importClause.namedBindings.elements) {
-          if (!visited.has(element.name.text)) continue;
-          const alias = element.propertyName ? `${element.propertyName.text} as ` : "";
-          const typeOnly = rewritten.importClause.phaseModifier === ts.SyntaxKind.TypeKeyword
-            || element.isTypeOnly;
-          names.set(element.name.text, `${typeOnly ? "type " : ""}${alias}${element.name.text}`);
-        }
-        if (names.size) hoistedImports.set(specifier, names);
-        continue;
-      }
-      hoistedStatements.push(statement);
-      hoisted.push(printer.printNode(ts.EmitHint.Unspecified, rewritten, file));
-    }
-  }
-
-  // Hoisted helpers carry their own type names -- `present(row: Row): Task` --
-  // which the first pass could not see because it ran before they were taken.
-  // Writing the type out is better than importing it: the module it came from
-  // has its own dependencies, and this one does not need them.
-  for (const statement of hoistedStatements) {
-    for (const name of referencedNames([statement], new Set(schemaTypes.keys()))) {
-      const alias = foreignTypes.get(name);
-      if (!alias || hoistedTypeNames.has(name) || entryTypeNames.has(name)) continue;
-      hoistedTypes.push(expandInferText(
-        printer.printNode(ts.EmitHint.Unspecified, alias, alias.getSourceFile()),
-        schemaTypes,
+      hoisted.push(expandInferText(
+        printer.printNode(
+          ts.EmitHint.Unspecified,
+          rewriteRelativeModule(statement, file.fileName, outputPath),
+          file,
+        ),
+        types,
       ));
-      hoistedTypeNames.add(name);
     }
   }
-  for (const names of hoistedImports.values()) {
-    for (const name of hoistedTypeNames) names.delete(name);
-  }
-  for (const [specifier, names] of hoistedImports) {
-    if (!names.size) hoistedImports.delete(specifier);
+  for (const [source, names] of hoistedImports) {
+    if (!names.size) hoistedImports.delete(source);
   }
 
   return body
@@ -1854,7 +1752,7 @@ const retainedSource = (
           return bound && !references.has(bound) ? [] : [print(statement)];
         }
         const kept = bindings.elements.filter(element =>
-          references.has(element.name.text) && !hoistedTypeNames.has(element.name.text));
+          references.has(element.name.text) && !upgraded.has(element.name.text));
         if (!kept.length) return [];
         // the specifier has to come from the rewritten statement, or a relative
         // path ends up resolved against the wrong directory
@@ -1867,14 +1765,11 @@ const retainedSource = (
           const alias = element.propertyName ? `${element.propertyName.text} as ` : "";
           return `${!typeOnly && element.isTypeOnly ? "type " : ""}${alias}${element.name.text}`;
         });
-        const extra = hoistedImports.get(target);
+        // `import type { ... }` erases everything in it, so a value cannot join one
+        const extra = typeOnly ? undefined : hoistedImports.get(JSON.stringify(target));
         if (extra) {
-          const already = new Set(kept.map(element => element.name.text));
-          for (const [name, text] of extra) {
-            if (already.has(name)) continue;
-            names.push(typeOnly ? text.replace(/^type /, "") : text);
-          }
-          hoistedImports.delete(target);
+          names.push(...extra.values());
+          hoistedImports.delete(JSON.stringify(target));
         }
         return [
           `import ${typeOnly ? "type " : ""}{ ${names.join(", ")} } from ${JSON.stringify(target)};`,
@@ -1904,8 +1799,9 @@ const retainedSource = (
       return [print(statement)];
     })
     .concat(
-      [...hoistedImports].map(([specifier, names]) =>
-        `import { ${[...names.values()].join(", ")} } from ${JSON.stringify(specifier)};`),
+      [...hoistedImports].map(([source, names]) =>
+        `import { ${[...names.values()].join(", ")} } from ${source};`),
+      hoistedBindings,
       hoistedTypes,
       hoisted,
     )
@@ -2164,12 +2060,9 @@ const methodArguments = (
 
 const generateRouteMethod = (
   route: CompiledRoute,
-  sourceFile: ts.SourceFile,
+  print: (node: ts.Node) => string,
   onRequest?: HandlerNode,
 ) => {
-  const printer = ts.createPrinter({ newLine: ts.NewLineKind.LineFeed });
-  const print = (node: ts.Node) =>
-    printer.printNode(ts.EmitHint.Expression, node, ownerFile(node, sourceFile));
   const headers = responseHeaders(route);
   const headersLiteral = headers.size ? JSON.stringify(Object.fromEntries(headers)) : "";
   const headerOptions = headersLiteral ? `, { headers: ${headersLiteral} }` : "";
@@ -2220,7 +2113,7 @@ const generateRouteMethod = (
   const args = methodArguments(route, binding.req, binding.server) || (onRequest ? binding.req : "");
   const prelude = requestPrelude(route, binding.req, headersLiteral);
   const hookPrelude = onRequest
-    ? [`await (${print(onRequest)})(${binding.req});`]
+    ? [`await ${callWith(onRequest, print(onRequest), binding.req)};`]
     : [];
   const finish = (response: string) => {
     if (!headers.size) return [`return ${response};`];
@@ -2294,12 +2187,18 @@ const indent = (value: string, spaces: number) => {
     .join("\n");
 };
 
+/** Bun matches `/files/*` as "anything under it"; a `*` elsewhere is just a character. */
+const isWildcard = (segment: string, index: number, segments: readonly string[]) =>
+  segment === "*" && index === segments.length - 1;
+
 const fallbackCondition = (path: string) => {
-  if (!pathParams(path).length) return `path === ${JSON.stringify(path)}`;
+  if (!pathParams(path).length && !path.endsWith("/*")) return `path === ${JSON.stringify(path)}`;
   const pattern = path
     .split("/")
-    .map(segment =>
-      segment.startsWith(":")
+    .map((segment, index, segments) =>
+      isWildcard(segment, index, segments)
+        ? ".*"
+        : segment.startsWith(":")
         ? "[^/]+"
         : segment.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
     )
@@ -2319,10 +2218,11 @@ const allowedMethods = (routes: Array<{ method: HttpMethod }>) => {
 const compareFallbackPaths = (left: string, right: string) => {
   const leftSegments = left.split("/");
   const rightSegments = right.split("/");
+  const looseness = (segments: string[], index: number) =>
+    isWildcard(segments[index]!, index, segments) ? 2 : segments[index]!.startsWith(":") ? 1 : 0;
   for (let index = 0; index < Math.min(leftSegments.length, rightSegments.length); index++) {
-    const leftParam = leftSegments[index]!.startsWith(":");
-    const rightParam = rightSegments[index]!.startsWith(":");
-    if (leftParam !== rightParam) return leftParam ? 1 : -1;
+    const difference = looseness(leftSegments, index) - looseness(rightSegments, index);
+    if (difference) return difference;
   }
   return 0;
 };
@@ -2395,6 +2295,7 @@ const generateCode = (
   sourceFile: ts.SourceFile,
   retained: string,
   globalHeaders: ReadonlyMap<string, string>,
+  typesIn: SchemaTypes,
 ) => {
   const globalHeaderLiteral = globalHeaders.size
     ? JSON.stringify(Object.fromEntries(globalHeaders))
@@ -2402,8 +2303,10 @@ const generateCode = (
   const globalSpread = globalHeaderLiteral ? "...__orvoxGlobalHeaders, " : "";
   const globalOption = globalHeaderLiteral ? ", headers: __orvoxGlobalHeaders" : "";
   const printer = ts.createPrinter({ newLine: ts.NewLineKind.LineFeed });
-  const print = (node: ts.Node) =>
-    printer.printNode(ts.EmitHint.Expression, node, ownerFile(node, sourceFile));
+  const print = (node: ts.Node) => {
+    const file = ownerFile(node, sourceFile);
+    return expandInferText(printer.printNode(ts.EmitHint.Expression, node, file), typesIn(file));
+  };
   const groups = new Map<string, CompiledRoute[]>();
   for (const route of routes) {
     const group = groups.get(route.path) ?? [];
@@ -2423,7 +2326,7 @@ const generateCode = (
     const group = groups.get(path) ?? [];
     routeLines.push(`    ${JSON.stringify(path)}: {`);
     for (const route of group) {
-      const generated = generateRouteMethod(route, sourceFile, hooks.onRequest);
+      const generated = generateRouteMethod(route, print, hooks.onRequest);
       needsHelper ||= generated.needsHelper;
       needsInvalidJson ||= generated.needsInvalidJson;
       needsValidation ||= generated.needsValidation;
@@ -2511,6 +2414,7 @@ const generateCode = (
   if (needsHelper) {
     blocks.push(`function __orvoxResponse(value: unknown): Response {
   if (value instanceof Response) return value;
+  if (value === undefined) return new Response(null, { status: 204 });
   if (typeof value === "string") return new Response(value);
   return Response.json(value);
 }`);
@@ -2531,7 +2435,9 @@ const generateCode = (
   const errorHandler = hooks.onError
     ? `  async error(error) {
     try {
-      const __orvoxOutput = __orvoxResponse(await (${print(hooks.onError)})(error));
+      const __orvoxResult: unknown = await ${callWith(hooks.onError, print(hooks.onError), "error")};
+      if (__orvoxResult === undefined) return new Response("Internal Server Error", { status: 500${globalOption} });
+      const __orvoxOutput = __orvoxResponse(__orvoxResult);
 ${[...setResponseHeaders("__orvoxOutput", globalHeaders, "      "), "      return __orvoxOutput;"].join("\n")}
     } catch {
       return new Response("Internal Server Error", { status: 500${globalOption} });
@@ -2579,7 +2485,7 @@ ${shutdown}
  * not be opened. Saying "must be a top-level const" about a const that plainly
  * is one, in another file, sends people looking in the wrong place.
  */
-const withImportContext = <T>(modules: ModuleContext, run: () => T): T => {
+const withImportContext = <T>(modules: Modules, run: () => T): T => {
   try {
     return run();
   } catch (error) {
@@ -2619,32 +2525,37 @@ export function compileSource(
 
   const appName = findAppName(sourceFile);
   const warnings: AnalysisWarning[] = [];
-  const modules = collectModuleContext(sourceFile, options.readModule);
+  const modules = createModules(sourceFile, options.readModule);
   const parsed = withImportContext(modules, () =>
     parseRoutes(sourceFile, appName, warnings, modules));
   const { routes, globalHeaders, usedSchemas } = parsed;
 
   // `Infer<typeof S>` is a type-only use of a schema that has otherwise been
   // compiled into checks. Spelling the type out is what lets S be erased.
-  const schemaTypes = new Map<string, string>();
-  const inferCandidates = inferredNames([sourceFile, ...modules.typeAliases.values()]);
-  for (const name of new Set([...parsed.schemaNames, ...inferCandidates])) {
-    const initializer = modules.declarations.get(name);
-    if (!initializer) continue;
-    try {
-      schemaTypes.set(name, schemaToTypeText(parseSchemaExpression(
-        initializer,
-        modules.namespaces,
-        modules.declarations,
-        new Set(),
-        (code, message) => {
-          throw new CompileError(code, message);
-        },
-      )));
-    } catch {
-      // not a schema after all -- middleware and handlers share the same set
+  const typesByFile = new Map<ts.SourceFile, Map<string, string>>();
+  const typesIn: SchemaTypes = file => {
+    const known = typesByFile.get(file);
+    if (known) return known;
+    const types = new Map<string, string>();
+    typesByFile.set(file, types);
+    for (const name of inferredNames([file])) {
+      const origin = modules.lookup(file, name);
+      if (origin?.kind !== "value" || !origin.initializer) continue;
+      try {
+        types.set(name, schemaToTypeText(parseSchemaExpression(
+          origin.initializer,
+          modules,
+          new Set(),
+          (code, message) => {
+            throw new CompileError(code, message);
+          },
+        )));
+      } catch {
+        // not a schema the compiler can read, so the type stays as it was written
+      }
     }
-  }
+    return types;
+  };
   const { hooks, websockets } = parseRuntime(sourceFile, appName);
   if (!routes.length && !websockets.length) {
     throw new CompileError("ORVOX_ROUTE_REQUIRED", "No routes were found.");
@@ -2676,8 +2587,8 @@ export function compileSource(
     outputPath,
     usedSchemas,
     printedNodes,
-    schemaTypes,
-    modules.typeAliases,
+    modules,
+    typesIn,
   );
   const manifestRoutes = routes.map(
     ({ handler: _handler, raw: _raw, middlewareNodes: _middlewareNodes, ...route }) => route,
@@ -2685,7 +2596,7 @@ export function compileSource(
   const normalizedEntry = slash(relative(process.cwd(), entryPath));
   const openapi = generateOpenAPI(routes, hooks.openapi);
   return {
-    code: generateCode(routes, websockets, hooks, sourceFile, retained, globalHeaders),
+    code: generateCode(routes, websockets, hooks, sourceFile, retained, globalHeaders, typesIn),
     manifest: { version: 1, entry: normalizedEntry, routes: manifestRoutes },
     analysis: { version: 1, entry: normalizedEntry, warnings },
     openapi,

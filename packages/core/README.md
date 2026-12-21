@@ -73,7 +73,7 @@ handlers. The compiler refuses what it cannot see rather than guessing.
 - **Bodies are closed.** An undeclared property is a `400`, so `Infer<typeof Schema>` is exactly what arrives.
 - **`headers` is a plain object**, not a `Headers` instance — `headers.authorization`, not `headers.get(…)`. Only the keys you name are read off the request.
 - **`app.use()` is positional.** It covers the routes declared after it.
-- **Groups do not nest.** Declare group middleware in the group options.
+- **Groups nest**, and middleware accumulates outward-in. Declare it in the group options; there is no `group.use()`.
 
 ## Docs
 
