@@ -49,7 +49,7 @@ Failures carry an `ORVOX_*` code. The common ones:
 | Code | Fix |
 | --- | --- |
 | `ORVOX_APP_REQUIRED` | Move `const app = orvox()` to the top level |
-| `ORVOX_INLINE_HANDLER_REQUIRED` | Inline the handler at the route registration |
+| `ORVOX_INLINE_HANDLER_REQUIRED` | Inline the handler, or name a top-level `const` holding one |
 | `ORVOX_STATIC_DSL_REQUIRED` | Lift `app.use()`, `group()`, and hooks to the outermost scope |
 | `ORVOX_UNSUPPORTED_CONTEXT` | Declare the `body` schema, or a `derive()` that supplies the key |
 | `ORVOX_AMBIGUOUS_ROUTE` | Two paths reduce to one pattern — merge or reshape them |

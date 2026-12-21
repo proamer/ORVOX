@@ -1,4 +1,5 @@
 import ts from "typescript";
+import type { Modules } from "./modules.ts";
 
 export type SchemaIR =
   | { kind: "string"; min?: number; max?: number }
@@ -90,71 +91,36 @@ const parseBounds = (
   return result;
 };
 
-export const schemaNamespaces = (sourceFile: ts.SourceFile) => {
-  const names = new Set<string>();
-  for (const statement of sourceFile.statements) {
-    if (
-      !ts.isImportDeclaration(statement) ||
-      !ts.isStringLiteral(statement.moduleSpecifier) ||
-      !["@orvox/core", "@orvox/schema"].includes(statement.moduleSpecifier.text)
-    ) continue;
-    const bindings = statement.importClause?.namedBindings;
-    if (!bindings || !ts.isNamedImports(bindings)) continue;
-    for (const element of bindings.elements) {
-      if ((element.propertyName ?? element.name).text === "t") names.add(element.name.text);
-    }
-  }
-  return names;
-};
-
-export const topLevelInitializers = (sourceFile: ts.SourceFile) => {
-  const result = new Map<string, ts.Expression>();
-  for (const statement of sourceFile.statements) {
-    if (!ts.isVariableStatement(statement)) continue;
-    for (const declaration of statement.declarationList.declarations) {
-      if (ts.isIdentifier(declaration.name) && declaration.initializer) {
-        result.set(declaration.name.text, declaration.initializer);
-      }
-    }
-  }
-  return result;
-};
-
 export function parseSchemaExpression(
   input: ts.Expression,
-  namespaces: ReadonlySet<string>,
-  declarations: ReadonlyMap<string, ts.Expression>,
+  modules: Modules,
+  /** Entry-file names consumed here, so their declarations can be erased. */
   usedDeclarations: Set<string>,
   fail: Fail,
-  resolving = new Set<string>(),
+  resolving = new Set<ts.Node>(),
 ): SchemaIR {
   input = unwrap(input);
-  if (ts.isIdentifier(input)) {
-    const initializer = declarations.get(input.text);
+  const nested = (inner: ts.Expression) =>
+    parseSchemaExpression(inner, modules, usedDeclarations, fail, resolving);
+  if (modules.isReference(input)) {
+    const name = input.getText();
+    const initializer = modules.initializer(input);
     if (!initializer) {
-      return fail("ORVOX_STATIC_SCHEMA_REQUIRED", `Schema "${input.text}" must be a top-level const.`);
+      return fail("ORVOX_STATIC_SCHEMA_REQUIRED", `Schema "${name}" must be a top-level const.`);
     }
-    if (resolving.has(input.text)) {
-      return fail("ORVOX_SCHEMA_CYCLE", `Schema "${input.text}" references itself.`);
+    if (resolving.has(initializer)) {
+      return fail("ORVOX_SCHEMA_CYCLE", `Schema "${name}" references itself.`);
     }
-    usedDeclarations.add(input.text);
-    resolving.add(input.text);
-    const schema = parseSchemaExpression(
-      initializer,
-      namespaces,
-      declarations,
-      usedDeclarations,
-      fail,
-      resolving,
-    );
-    resolving.delete(input.text);
+    if (input.getSourceFile() === modules.entry) usedDeclarations.add(name);
+    resolving.add(initializer);
+    const schema = nested(initializer);
+    resolving.delete(initializer);
     return schema;
   }
   if (
     !ts.isCallExpression(input) ||
     !ts.isPropertyAccessExpression(input.expression) ||
-    !ts.isIdentifier(input.expression.expression) ||
-    !namespaces.has(input.expression.expression.text)
+    modules.orvoxExport(input.expression.expression) !== "t"
   ) {
     return fail("ORVOX_STATIC_SCHEMA_REQUIRED", "Schemas must use the imported t builders.");
   }
@@ -172,7 +138,7 @@ export function parseSchemaExpression(
     if (!inner) return fail("ORVOX_SCHEMA_ARGUMENT", "t.optional() requires a schema.");
     return {
       kind: "optional",
-      inner: parseSchemaExpression(inner, namespaces, declarations, usedDeclarations, fail, resolving),
+      inner: nested(inner),
     };
   }
   if (method === "number") {
@@ -211,8 +177,7 @@ export function parseSchemaExpression(
     if (!list || !ts.isArrayLiteralExpression(list)) {
       return fail("ORVOX_STATIC_SCHEMA_REQUIRED", "t.union() requires an array literal of branches.");
     }
-    const branches = list.elements.map(element =>
-      parseSchemaExpression(element, namespaces, declarations, usedDeclarations, fail, resolving));
+    const branches = list.elements.map(nested);
     if (branches.length < 2) {
       return fail("ORVOX_SCHEMA_OPTION", "t.union() requires at least two branches.");
     }
@@ -244,7 +209,7 @@ export function parseSchemaExpression(
     if (!items) return fail("ORVOX_SCHEMA_ARGUMENT", "t.array() requires an item schema.");
     return {
       kind: "array",
-      items: parseSchemaExpression(items, namespaces, declarations, usedDeclarations, fail, resolving),
+      items: nested(items),
       ...parseBounds(input.arguments[1], fail),
     };
   }
@@ -265,14 +230,7 @@ export function parseSchemaExpression(
       if (properties.some(item => item.name === name)) {
         return fail("ORVOX_SCHEMA_PROPERTY", `Duplicate schema property "${name}".`);
       }
-      const schema = parseSchemaExpression(
-        property.initializer,
-        namespaces,
-        declarations,
-        usedDeclarations,
-        fail,
-        resolving,
-      );
+      const schema = nested(property.initializer);
       properties.push(schema.kind === "optional"
         ? { name, required: false, schema: schema.inner }
         : { name, required: true, schema });
