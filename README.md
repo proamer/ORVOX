@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <code>1.0.1</code> · MIT · requires Bun 1.4+
+  <code>1.1.0</code> · MIT · requires Bun 1.4+
 </p>
 
 ---
@@ -252,12 +252,16 @@ find them that is refused.
 - **`Infer<typeof X>` costs nothing.** It is replaced by the shape it means, so the schema it names is compiled away like any other and the output does not import `@orvox/core` for a type that is erased before the file runs.
 - **A body schema owns the body.** Declaring one makes the route parse it, so reading it again from `request` would get an empty stream — the compiler refuses that rather than letting it 500. The rest of `request` stays available.
 - **`response` is checked by the type system, not at runtime.** A declared response constrains what the handler may return, so the document and the code cannot drift apart without the build saying so, and nothing is re-checked per request. Returning a `Response` stays legal — statuses and headers are not something a body schema describes.
-- **`query` and `params` convert as well as validate.** Those values arrive as strings, so a `t.int()` declared there parses rather than rejects, and the handler receives a number. A `t.int()` in a body still refuses a string — position decides, and there is no second set of builders. Query maps stay open, unlike bodies: undeclared parameters are ignored rather than rejected.
-- **`app.use()` is positional.** Global middleware applies to the routes declared *after* it. Declaring it late is legal but raises `ORVOX_LATE_GLOBAL_MIDDLEWARE` in `analysis.json`.
+- **`query` and `params` convert as well as validate.** Those values arrive as strings, so a `t.int()` declared there parses rather than rejects, and the handler receives a number. A `t.int()` in a body still refuses a string — position decides, and there is no second set of builders. A repeated parameter is a `t.array()`: `?tag=a&tag=b`. Query maps stay open, unlike bodies: undeclared parameters are ignored rather than rejected.
+- **Guards run before the body is read.** Each part of the request is parsed just before the first thing that reads it, so a guard on a header turns a stranger away without parsing what they sent. A guard that reads `body` gets a validated one.
+- **Sockets take middleware too.** Guards and derives run before the upgrade, and what they derive is on `socket.data` for as long as the socket is open. Browsers cannot set headers on a WebSocket, so a guard meant for them should read a cookie or a query parameter.
+- **`app.use()` is positional.** Global middleware applies to the routes and sockets declared *after* it. Declaring it late is legal but raises `ORVOX_LATE_GLOBAL_MIDDLEWARE` in `analysis.json`.
 - **`header()` covers the whole route.** Static headers reach handler results, guard short-circuits, and validation `400`s alike. Globally registered ones also reach the fallback `404` / `405` / `OPTIONS` and the error handler.
 - **Groups nest, and middleware accumulates outward-in.** A nested group runs everything its ancestors declared, then its own. `group.use()` still fails the build — middleware belongs in the group options, where it is visible.
 - **Everything must be statically readable** — which is not the same as everything living in one file. Schemas, middleware, and handlers can be top-level `const`s, imported from other modules, and reached through a chain of them — barrels and `import * as` included — and each name means what it means in the file that wrote it. Route paths and group prefixes can come from a `const` too. What the compiler refuses is what it would have to *run* to know: a route registered in a loop, behind an `if`, or inside a function.
 - **Returning nothing is a `204`.** A handler that returns `undefined` answers with no body; `null` is still the JSON value `null`.
+- **Absent, `null`, and defaulted are three different things.** `t.optional()` may be left out, `t.nullable()` has to be sent but may be `null`, and `t.default(inner, value)` may be left out because the handler gets the value instead.
+- **A string can carry a `pattern` and a `format`.** `t.string({ max: 80, pattern: /^[a-z-]+$/ })`, or `format` as `email`, `uuid`, `date`, `date-time`, or `uri`. Both reach the OpenAPI document, which is why a pattern takes no flag but `u`.
 - **Schema bounds are integers** for `t.int()` and item counts; `t.number()` takes fractional ones.
 - **Unions name their tag.** `t.union("type", [...])` compiles to a `switch`, so a failure is reported against the branch the tag selected rather than as "nothing matched". Every branch must be a `t.object()` setting that tag to a distinct literal; anything else fails the build naming the branch.
 
@@ -265,10 +269,11 @@ find them that is refused.
 
 - [x] Compile-time router — `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `raw`, and typed path params
 - [x] Declarations across modules — schemas, middleware, and handlers resolve through relative imports
-- [x] Compiled validation — objects, arrays, optionals, numbers, literals, enums, tagged unions, closed bodies
+- [x] Compiled validation — objects, arrays, optionals, nullables, defaults, numbers, string patterns and formats, literals, enums, tagged unions, closed bodies
 - [x] Flattened middleware — `header()`, `guard()`, `derive()`, and `group()` prefixes
 - [x] Production runtime — `onRequest` / `onError` / `onStop`, body-size limits, graceful shutdown
-- [x] WebSockets — compile-time route-id dispatch onto Bun's native handler
+- [x] WebSockets — compile-time route-id dispatch onto Bun's native handler, behind the same guards and derives as routes
+- [x] Build errors that name the file, line, and column
 - [x] OpenAPI 3.1 as a deterministic build artifact
 
 Emitted helpers are already conditional: `__orvoxResponse`, the validation error builders, and the global header table appear only when a route actually reaches them, and compiled schema and middleware declarations are erased once nothing references them. Dead code *you* wrote is kept verbatim — the compiler copies your non-route statements straight through instead of guessing at reachability. If that matters, run the output through `bun build --minify`, which shakes better than anything worth reimplementing here.

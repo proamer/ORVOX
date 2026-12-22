@@ -1,5 +1,6 @@
 import { dirname, resolve } from "node:path";
 import ts from "typescript";
+import { refuseSyntaxErrors } from "./errors.ts";
 
 export type ModuleReader = (specifier: string, fromPath: string) =>
   { path: string; text: string } | undefined;
@@ -71,14 +72,20 @@ export const createModules = (entry: ts.SourceFile, read: ModuleReader | undefin
     let file: ts.SourceFile | undefined;
     if (source) {
       const path = slash(source.path);
-      file = files.get(path) ?? ts.createSourceFile(
-        source.path,
-        source.text,
-        ts.ScriptTarget.Latest,
-        true,
-        ts.ScriptKind.TS,
-      );
-      files.set(path, file);
+      file = files.get(path);
+      if (!file) {
+        file = ts.createSourceFile(
+          source.path,
+          source.text,
+          ts.ScriptTarget.Latest,
+          true,
+          ts.ScriptKind.TS,
+        );
+        // Anything can be imported; only TypeScript is expected to parse as it.
+        // Before it is remembered, so asking again is refused again.
+        if (/\.[cm]?ts$/.test(path)) refuseSyntaxErrors(file);
+        files.set(path, file);
+      }
     }
     opened.set(request, file);
     return file;

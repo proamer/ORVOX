@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, relative, resolve } from "node:path";
 import ts from "typescript";
+import { at, CompileError, locate, refuseSyntaxErrors } from "./errors.ts";
 import {
   bindingNames,
   createModules,
@@ -12,12 +13,16 @@ import {
 import {
   emitStringMapValidation,
   emitValidation,
+  isWireValue,
+  MISPLACED_DEFAULT,
   parseSchemaExpression,
+  propertyToOpenAPI,
   schemaToOpenAPI,
   schemaToTypeText,
   type SchemaIR,
 } from "./schema.ts";
 
+export { CompileError, type SourceLocation } from "./errors.ts";
 export type { ModuleReader } from "./modules.ts";
 
 export type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
@@ -104,16 +109,6 @@ export type CompileFilesResult = CompileResult & {
   openapiPath: string;
 };
 
-export class CompileError extends Error {
-  constructor(
-    readonly code: string,
-    message: string,
-  ) {
-    super(message);
-    this.name = "CompileError";
-  }
-}
-
 type HandlerNode = ts.ArrowFunction | ts.FunctionExpression;
 
 type CompiledMiddleware =
@@ -121,10 +116,26 @@ type CompiledMiddleware =
   | { kind: "guard"; handler: HandlerNode }
   | { kind: "derive"; handler: HandlerNode; keys: string[] };
 
-type CompiledRoute = RouteManifestEntry & {
+/** What one handler reads. The manifest's `needs` is the union over a route. */
+type ContextReads = RouteNeeds & { params: boolean };
+
+/** Middleware placed on a route, knowing what it reads there. */
+type PlacedMiddleware =
+  | Extract<CompiledMiddleware, { kind: "header" }>
+  | (Exclude<CompiledMiddleware, { kind: "header" }> & { reads: ContextReads });
+
+/** Everything that has to happen before a handler -- or an upgrade -- runs. */
+type RequestPlan = {
+  needs: RouteNeeds;
+  middlewareNodes: PlacedMiddleware[];
+  schema?: SchemaIR;
+  querySchema?: SchemaIR;
+  paramsSchema?: SchemaIR;
+};
+
+type CompiledRoute = RouteManifestEntry & RequestPlan & {
   handler: HandlerNode;
   raw: boolean;
-  middlewareNodes: CompiledMiddleware[];
 };
 
 type RuntimeHooks = {
@@ -135,7 +146,7 @@ type RuntimeHooks = {
   onStop?: HandlerNode;
 };
 
-type CompiledWebSocketRoute = {
+type CompiledWebSocketRoute = RequestPlan & {
   path: string;
   open?: HandlerNode;
   message: HandlerNode;
@@ -293,6 +304,15 @@ const routePattern = (path: string) =>
     .map(segment => (segment.startsWith(":") ? ":" : segment))
     .join("/");
 
+const hookNames: ReadonlySet<string> = new Set(["onRequest", "onError", "onStop"]);
+
+const isCallTo = (node: ts.Node, target: string, method: string): node is ts.CallExpression =>
+  ts.isCallExpression(node) &&
+  ts.isPropertyAccessExpression(node.expression) &&
+  ts.isIdentifier(node.expression.expression) &&
+  node.expression.expression.text === target &&
+  node.expression.name.text === method;
+
 const appRouteCall = (node: ts.Node, appName: string) => {
   if (!ts.isCallExpression(node)) return undefined;
   const callee = node.expression;
@@ -387,8 +407,8 @@ const contextNeeds = (
   route: string,
   warnings: AnalysisWarning[],
   extensions: ReadonlySet<string> = new Set(),
-) => {
-  const needs = emptyNeeds();
+): ContextReads => {
+  const needs: ContextReads = { ...emptyNeeds(), params: false };
   if (raw) {
     needs.rawRequest = true;
     needs.server = handler.parameters.length > 1;
@@ -396,9 +416,9 @@ const contextNeeds = (
   }
   const parameter = handler.parameters[0];
   if (!parameter) return needs;
-  const mark = (key: string) => {
-    if (key === "params") return;
-    if (key === "body") needs.body = true;
+  const mark = (key: string, node: ts.Node) => {
+    if (key === "params") needs.params = true;
+    else if (key === "body") needs.body = true;
     else if (key === "query") needs.query = true;
     else if (key === "cookies") needs.cookies = true;
     else if (key === "request" || key === "rawRequest") needs.rawRequest = true;
@@ -407,6 +427,7 @@ const contextNeeds = (
       throw new CompileError(
         "ORVOX_UNSUPPORTED_CONTEXT",
         `Context property "${key}" is not declared by this route.`,
+        locate(node),
       );
     }
   };
@@ -420,7 +441,7 @@ const contextNeeds = (
         node.expression.text === contextName
       ) {
         const key = accessName(node);
-        if (key) mark(key);
+        if (key) mark(key, node);
         else conservative = true;
       } else if (ts.isIdentifier(node) && node.text === contextName) {
         const parent = node.parent;
@@ -435,6 +456,7 @@ const contextNeeds = (
     const headerNames = collectHeaderNames(handler, new Set(), contextName);
     if (headerNames.length) needs.headers = headerNames;
     if (conservative) {
+      needs.params = true;
       needs.body = true;
       needs.query = true;
       needs.headers = ["*"];
@@ -461,12 +483,13 @@ const contextNeeds = (
       throw new CompileError(
         "ORVOX_UNSUPPORTED_CONTEXT",
         "Nested and rest context bindings are not supported in v0.1.",
+        locate(element),
       );
     }
     const key = element.propertyName ?? element.name;
     const keyText =
       ts.isIdentifier(key) || ts.isStringLiteralLike(key) ? key.text : "";
-    mark(keyText);
+    mark(keyText, element);
     if (keyText === "headers") headerLocals.add(element.name.text);
   }
   const headerNames = collectHeaderNames(handler, headerLocals);
@@ -555,10 +578,11 @@ const deriveKeys = (handler: HandlerNode) => {
       throw new CompileError(
         "ORVOX_STATIC_DERIVE_REQUIRED",
         "derive() results must use static properties without spreads.",
+        locate(property),
       );
     }
     if (keys.includes(name)) {
-      throw new CompileError("ORVOX_DERIVE_KEY", `Duplicate derived context key "${name}".`);
+      throw new CompileError("ORVOX_DERIVE_KEY", `Duplicate derived context key "${name}".`, locate(property));
     }
     keys.push(name);
   }
@@ -570,6 +594,14 @@ const parseMiddleware = (
   modules: Modules,
   usedDeclarations: Set<string>,
   resolving = new Set<ts.Node>(),
+): CompiledMiddleware =>
+  at(input, () => readMiddleware(input, modules, usedDeclarations, resolving));
+
+const readMiddleware = (
+  input: ts.Expression,
+  modules: Modules,
+  usedDeclarations: Set<string>,
+  resolving: Set<ts.Node>,
 ): CompiledMiddleware => {
   input = unwrap(input);
   if (modules.isReference(input)) {
@@ -647,6 +679,7 @@ const parseMiddlewareInput = (
           throw new CompileError(
             "ORVOX_STATIC_MIDDLEWARE_REQUIRED",
             "Middleware arrays cannot contain spreads.",
+            locate(element),
           );
         }
         return element;
@@ -720,10 +753,13 @@ const parseRoutes = (
     return literalText(resolved && unwrap(resolved), code, message);
   };
   const usedSchemas = new Set<string>();
-  const parseSchema = (input: ts.Expression) =>
-    parseSchemaExpression(input, modules, usedSchemas, (code, message) => {
+  const parseSchema = (input: ts.Expression) => {
+    const schema = parseSchemaExpression(input, modules, usedSchemas, (code, message) => {
       throw new CompileError(code, message);
     });
+    if (schema.kind === "default") throw new CompileError("ORVOX_SCHEMA_OPTION", MISPLACED_DEFAULT);
+    return schema;
+  };
   const usedMiddleware = new Set<string>();
   const addGroup = (
     call: ts.CallExpression,
@@ -751,7 +787,7 @@ const parseRoutes = (
         (!ts.isIdentifier(property.name) && !ts.isStringLiteralLike(property.name)) ||
         property.name.text !== "use"
       ) {
-        throw new CompileError("ORVOX_STATIC_GROUP_REQUIRED", "Group options only support a static use property.");
+        throw new CompileError("ORVOX_STATIC_GROUP_REQUIRED", "Group options only support a static use property.", locate(property));
       }
       groupUse = property.initializer;
     }
@@ -773,21 +809,20 @@ const parseRoutes = (
     for (const groupStatement of configure.body.statements) {
       if (!ts.isExpressionStatement(groupStatement)) continue;
       const expression = unwrap(groupStatement.expression);
-      if (
-        ts.isCallExpression(expression) &&
-        ts.isPropertyAccessExpression(expression.expression) &&
-        ts.isIdentifier(expression.expression.expression) &&
-        expression.expression.expression.text === groupParameter.text &&
-        expression.expression.name.text === "group"
-      ) {
+      if (isCallTo(expression, groupParameter.text, "group")) {
         directGroupCalls.add(expression);
-        addGroup(expression, prefix, groupMiddleware);
+        at(expression, () => addGroup(expression, prefix, groupMiddleware));
+        continue;
+      }
+      if (isCallTo(expression, groupParameter.text, "ws")) {
+        directGroupCalls.add(expression);
+        at(expression, () => addWebSocket(expression, prefix, groupMiddleware));
         continue;
       }
       const groupCall = appRouteCall(groupStatement.expression, groupParameter.text);
       if (!groupCall) continue;
       directGroupCalls.add(groupCall);
-      addRoute(groupCall, prefix, groupMiddleware);
+      at(groupCall, () => addRoute(groupCall, prefix, groupMiddleware));
     }
     const inspectGroup = (node: ts.Node) => {
       const groupCall = appRouteCall(node, groupParameter.text);
@@ -795,6 +830,7 @@ const parseRoutes = (
         throw new CompileError(
           "ORVOX_STATIC_ROUTE_REQUIRED",
           "Routes must be registered as top-level statements.",
+          locate(node),
         );
       }
       if (
@@ -809,12 +845,28 @@ const parseRoutes = (
           throw new CompileError(
             "ORVOX_STATIC_DSL_REQUIRED",
             "group.use() is not supported; declare middleware in the group options.",
+            locate(node),
           );
         }
         if (called === "group") {
           throw new CompileError(
             "ORVOX_STATIC_DSL_REQUIRED",
             "Nested groups must be registered as top-level statements of their group.",
+            locate(node),
+          );
+        }
+        if (called === "ws") {
+          throw new CompileError(
+            "ORVOX_STATIC_DSL_REQUIRED",
+            "WebSocket routes must be registered as top-level statements of their group.",
+            locate(node),
+          );
+        }
+        if (hookNames.has(called)) {
+          throw new CompileError(
+            "ORVOX_STATIC_DSL_REQUIRED",
+            `${called}() covers the whole server; register it on the app, not a group.`,
+            locate(node),
           );
         }
       }
@@ -827,6 +879,95 @@ const parseRoutes = (
   const seen = new Set<string>();
   const patterns = new Map<string, string>();
   const routes: CompiledRoute[] = [];
+
+  /** Works out what each middleware reads here, given what the ones before it derived. */
+  const placeMiddleware = (nodes: CompiledMiddleware[], key: string) => {
+    const needs = emptyNeeds();
+    const extensions = new Set<string>();
+    const placed = nodes.map((middleware): PlacedMiddleware => {
+      if (middleware.kind === "header") return middleware;
+      const reads = at(middleware.handler, () =>
+        contextNeeds(middleware.handler, false, key, warnings, extensions));
+      mergeNeeds(needs, reads);
+      if (middleware.kind === "derive") {
+        for (const name of middleware.keys) extensions.add(name);
+      }
+      return { ...middleware, reads };
+    });
+    return { needs, extensions, placed };
+  };
+
+  const websockets: CompiledWebSocketRoute[] = [];
+  const addWebSocket = (
+    call: ts.CallExpression,
+    prefix: string,
+    inheritedMiddleware: CompiledMiddleware[],
+  ) => {
+    const path = joinRoutePath(prefix, literalFrom(
+      call.arguments[0],
+      "ORVOX_LITERAL_PATH_REQUIRED",
+      "WebSocket paths must be string literals, or a top-level const holding one.",
+    ));
+    validatePath(path);
+    if (pathParams(path).length) {
+      throw new CompileError(
+        "ORVOX_STATIC_WEBSOCKET_PATH_REQUIRED",
+        "WebSocket paths cannot contain parameters.",
+      );
+    }
+    if (websockets.some(item => item.path === path)) {
+      throw new CompileError("ORVOX_DUPLICATE_WEBSOCKET", `Duplicate WebSocket route: "${path}".`);
+    }
+    const options = call.arguments[1] && unwrap(call.arguments[1]);
+    if (!options || !ts.isObjectLiteralExpression(options)) {
+      throw new CompileError("ORVOX_STATIC_WEBSOCKET_REQUIRED", "WebSocket handlers must be an object literal.");
+    }
+    const handlers = new Map<string, HandlerNode>();
+    let use: ts.Expression | undefined;
+    for (const property of options.properties) {
+      const name = ts.isPropertyAssignment(property) &&
+        (ts.isIdentifier(property.name) || ts.isStringLiteralLike(property.name))
+        ? property.name.text
+        : undefined;
+      if (name === "use") {
+        use = (property as ts.PropertyAssignment).initializer;
+        continue;
+      }
+      if (
+        !name ||
+        !["open", "message", "close"].includes(name) ||
+        !isHandler((property as ts.PropertyAssignment).initializer)
+      ) {
+        throw new CompileError(
+          "ORVOX_STATIC_WEBSOCKET_REQUIRED",
+          "WebSocket open, message, and close handlers must be inline functions.",
+          locate(property),
+        );
+      }
+      if (handlers.has(name)) {
+        throw new CompileError("ORVOX_WEBSOCKET_HANDLER", `Duplicate WebSocket ${name} handler.`, locate(property));
+      }
+      handlers.set(name, (property as ts.PropertyAssignment).initializer as HandlerNode);
+    }
+    const message = handlers.get("message");
+    if (!message) {
+      throw new CompileError("ORVOX_WEBSOCKET_HANDLER", "WebSocket routes require a message handler.");
+    }
+    const { needs, placed } = placeMiddleware(
+      [...inheritedMiddleware, ...parseMiddlewareInput(use, modules, usedMiddleware)],
+      `GET ${path}`,
+    );
+    // An upgrade is a GET without a body, so there is nothing to parse.
+    needs.body = false;
+    websockets.push({
+      path,
+      needs,
+      middlewareNodes: placed,
+      message,
+      ...(handlers.get("open") ? { open: handlers.get("open")! } : {}),
+      ...(handlers.get("close") ? { close: handlers.get("close")! } : {}),
+    });
+  };
 
   const addRoute = (
     call: ts.CallExpression,
@@ -873,12 +1014,14 @@ const parseRoutes = (
           throw new CompileError(
             "ORVOX_STATIC_ROUTE_OPTIONS_REQUIRED",
             "Route options must use static property assignments.",
+            locate(property),
           );
         }
         if (!["handler", "body", "query", "params", "response", "use"].includes(property.name.text)) {
           throw new CompileError(
             "ORVOX_ROUTE_OPTION",
             `Unsupported route option "${property.name.text}".`,
+            locate(property),
           );
         }
         properties.set(property.name.text, property.initializer);
@@ -892,13 +1035,14 @@ const parseRoutes = (
       if (queryOption) {
         querySchema = parseSchema(queryOption);
         if (querySchema.kind !== "object") {
-          throw new CompileError("ORVOX_ROUTE_OPTION", "A query schema must be t.object().");
+          throw new CompileError("ORVOX_ROUTE_OPTION", "A query schema must be t.object().", locate(queryOption));
         }
         for (const property of querySchema.properties) {
-          if (!["string", "integer", "number", "boolean", "literal", "enum"].includes(property.schema.kind)) {
+          if (!isWireValue(property.schema.kind === "array" ? property.schema.items : property.schema)) {
             throw new CompileError(
               "ORVOX_ROUTE_OPTION",
-              `Query parameter "${property.name}" must be a primitive, literal, or enum.`,
+              `Query parameter "${property.name}" must be a primitive, literal, or enum, or an array of one.`,
+              locate(queryOption),
             );
           }
         }
@@ -907,7 +1051,7 @@ const parseRoutes = (
       if (paramsOption) {
         paramsSchema = parseSchema(paramsOption);
         if (paramsSchema.kind !== "object") {
-          throw new CompileError("ORVOX_ROUTE_OPTION", "A params schema must be t.object().");
+          throw new CompileError("ORVOX_ROUTE_OPTION", "A params schema must be t.object().", locate(paramsOption));
         }
         const declared = new Set(pathParams(path));
         for (const property of paramsSchema.properties) {
@@ -915,6 +1059,7 @@ const parseRoutes = (
             throw new CompileError(
               "ORVOX_ROUTE_OPTION",
               `Path "${path}" declares no param "${property.name}".`,
+              locate(paramsOption),
             );
           }
           // A matched route always supplies every param in its path, so an
@@ -923,12 +1068,14 @@ const parseRoutes = (
             throw new CompileError(
               "ORVOX_ROUTE_OPTION",
               `Path param "${property.name}" cannot be optional.`,
+              locate(paramsOption),
             );
           }
-          if (!["string", "integer", "number", "boolean", "literal", "enum"].includes(property.schema.kind)) {
+          if (!isWireValue(property.schema)) {
             throw new CompileError(
               "ORVOX_ROUTE_OPTION",
               `Path param "${property.name}" must be a primitive, literal, or enum.`,
+              locate(paramsOption),
             );
           }
         }
@@ -954,12 +1101,14 @@ const parseRoutes = (
         throw new CompileError(
           "ORVOX_INLINE_HANDLER_REQUIRED",
           `Route handler "${name}" must be a top-level const holding a function expression.`,
+          locate(reference),
         );
       }
       if (!isHandler(unwrap(initializer))) {
         throw new CompileError(
           "ORVOX_INLINE_HANDLER_REQUIRED",
           `Route handler "${name}" must hold an arrow or function expression.`,
+          locate(reference),
         );
       }
       if (reference.getSourceFile() === modules.entry) usedSchemas.add(name);
@@ -969,6 +1118,7 @@ const parseRoutes = (
       throw new CompileError(
         "ORVOX_INLINE_HANDLER_REQUIRED",
         "Route handlers must be inline arrow or function expressions, or a top-level const holding one.",
+        handler && locate(handler),
       );
     }
     const key = `${method} ${path}`;
@@ -988,7 +1138,10 @@ const parseRoutes = (
       );
     }
     patterns.set(patternKey, path);
-    const middlewareNodes = raw ? [] : [...inheritedMiddleware, ...routeMiddleware];
+    const { needs, extensions, placed: middlewareNodes } = placeMiddleware(
+      raw ? [] : [...inheritedMiddleware, ...routeMiddleware],
+      key,
+    );
     let responseMode = raw ? "response" : inferResponseMode(handler);
     if (
       responseMode === "static" &&
@@ -1004,18 +1157,6 @@ const parseRoutes = (
         message: "Block handler uses the conservative response adapter in v0.1.",
       });
     }
-    const needs = emptyNeeds();
-    const extensions = new Set<string>();
-    for (const middleware of middlewareNodes) {
-      if (middleware.kind === "header") continue;
-      mergeNeeds(
-        needs,
-        contextNeeds(middleware.handler, false, key, warnings, extensions),
-      );
-      if (middleware.kind === "derive") {
-        for (const name of middleware.keys) extensions.add(name);
-      }
-    }
     mergeNeeds(needs, contextNeeds(handler, raw, key, warnings, extensions));
     if (schema) {
       needs.body = true;
@@ -1024,6 +1165,17 @@ const parseRoutes = (
         throw new CompileError(
           "ORVOX_UNSUPPORTED_CONTEXT",
           `The body of "${key}" is already parsed by its body schema; ${reread} would read an empty stream.`,
+          locate(handler),
+        );
+      }
+    }
+    for (const middleware of needs.body ? middlewareNodes : []) {
+      const consumed = middleware.kind !== "header" && rereadsBody(middleware.handler);
+      if (consumed) {
+        throw new CompileError(
+          "ORVOX_UNSUPPORTED_CONTEXT",
+          `Middleware on "${key}" reads ${consumed}, which leaves nothing for the route to parse; read it from request.clone() instead.`,
+          locate(middleware.handler),
         );
       }
     }
@@ -1055,13 +1207,18 @@ const parseRoutes = (
       call.expression.expression.text !== appName
     ) continue;
     const name = call.expression.name.text;
-    if (![...routeMethods.keys(), "raw", "use", "group"].includes(name)) continue;
+    if (![...routeMethods.keys(), "raw", "use", "group", "ws"].includes(name)) continue;
     directAppCalls.add(call);
+    if (name === "ws") {
+      at(call, () => addWebSocket(call, "", globalMiddleware));
+      continue;
+    }
     if (name === "use") {
-      if (routes.length) {
+      const covered = routes[routes.length - 1] ?? websockets[websockets.length - 1];
+      if (covered) {
         warnings.push({
           code: "ORVOX_LATE_GLOBAL_MIDDLEWARE",
-          route: `${routes[routes.length - 1]!.method} ${routes[routes.length - 1]!.path}`,
+          route: `${"method" in covered ? covered.method : "GET"} ${covered.path}`,
           message: "app.use() only applies to routes declared after it.",
         });
       }
@@ -1072,11 +1229,11 @@ const parseRoutes = (
       continue;
     }
     if (name !== "group") {
-      addRoute(call, "", globalMiddleware);
+      at(call, () => addRoute(call, "", globalMiddleware));
       continue;
     }
 
-    addGroup(call, "", globalMiddleware);
+    at(call, () => addGroup(call, "", globalMiddleware));
   }
 
   const inspectNested = (node: ts.Node) => {
@@ -1085,18 +1242,22 @@ const parseRoutes = (
       ts.isPropertyAccessExpression(node.expression) &&
       ts.isIdentifier(node.expression.expression) &&
       node.expression.expression.text === appName &&
-      [...routeMethods.keys(), "raw", "use", "group"].includes(node.expression.name.text) &&
+      [...routeMethods.keys(), "raw", "use", "group", "ws"].includes(node.expression.name.text) &&
       !directAppCalls.has(node)
     ) {
       if (routeMethods.has(node.expression.name.text) || node.expression.name.text === "raw") {
         throw new CompileError(
           "ORVOX_STATIC_ROUTE_REQUIRED",
           "Routes must be registered as top-level statements.",
+          locate(node),
         );
       }
       throw new CompileError(
         "ORVOX_STATIC_DSL_REQUIRED",
-        "Middleware and groups must be registered as top-level statements.",
+        node.expression.name.text === "ws"
+          ? "WebSocket routes must be registered as top-level statements."
+          : "Middleware and groups must be registered as top-level statements.",
+        locate(node),
       );
     }
     ts.forEachChild(node, inspectNested);
@@ -1110,6 +1271,7 @@ const parseRoutes = (
 
   return {
     routes,
+    websockets,
     globalHeaders,
     usedSchemas: new Set([...usedSchemas, ...usedMiddleware]),
   };
@@ -1134,7 +1296,7 @@ const parseRuntime = (sourceFile: ts.SourceFile, appName: string) => {
       const options = declaration.initializer.arguments[0] && unwrap(declaration.initializer.arguments[0]);
       if (!options) continue;
       if (!ts.isObjectLiteralExpression(options)) {
-        throw new CompileError("ORVOX_STATIC_OPTIONS_REQUIRED", "orvox() options must be an object literal.");
+        throw new CompileError("ORVOX_STATIC_OPTIONS_REQUIRED", "orvox() options must be an object literal.", locate(options));
       }
       for (const property of options.properties) {
         if (
@@ -1145,12 +1307,13 @@ const parseRuntime = (sourceFile: ts.SourceFile, appName: string) => {
           throw new CompileError(
             "ORVOX_SERVER_OPTION",
             "Only maxRequestBodySize and openapi are supported in orvox() options.",
+            locate(property),
           );
         }
         if (property.name.text === "openapi") {
           const document = unwrap(property.initializer);
           if (!ts.isObjectLiteralExpression(document)) {
-            throw new CompileError("ORVOX_SERVER_OPTION", "openapi must be an object literal.");
+            throw new CompileError("ORVOX_SERVER_OPTION", "openapi must be an object literal.", locate(property));
           }
           for (const field of document.properties) {
             // Read the name first so `{ version }` shorthand reports the value
@@ -1160,14 +1323,15 @@ const parseRuntime = (sourceFile: ts.SourceFile, appName: string) => {
               ? field.name.text
               : undefined;
             if (!name || !["title", "version"].includes(name)) {
-              throw new CompileError("ORVOX_SERVER_OPTION", "openapi accepts only title and version.");
+              throw new CompileError("ORVOX_SERVER_OPTION", "openapi accepts only title and version.", locate(field));
             }
             const message = `openapi.${name} must be a non-empty string literal.`;
             if (!ts.isPropertyAssignment(field)) {
-              throw new CompileError("ORVOX_SERVER_OPTION", message);
+              throw new CompileError("ORVOX_SERVER_OPTION", message, locate(field));
             }
-            const text = literalText(unwrap(field.initializer), "ORVOX_SERVER_OPTION", message);
-            if (!text) throw new CompileError("ORVOX_SERVER_OPTION", message);
+            const text = at(field, () =>
+              literalText(unwrap(field.initializer), "ORVOX_SERVER_OPTION", message));
+            if (!text) throw new CompileError("ORVOX_SERVER_OPTION", message, locate(field));
             hooks.openapi[name as "title" | "version"] = text;
           }
           continue;
@@ -1177,6 +1341,7 @@ const parseRuntime = (sourceFile: ts.SourceFile, appName: string) => {
           throw new CompileError(
             "ORVOX_SERVER_OPTION",
             "maxRequestBodySize must be a positive integer literal.",
+            locate(property),
           );
         }
         hooks.maxRequestBodySize = value;
@@ -1185,9 +1350,6 @@ const parseRuntime = (sourceFile: ts.SourceFile, appName: string) => {
   }
 
   const directCalls = new Set<ts.CallExpression>();
-  const websockets: CompiledWebSocketRoute[] = [];
-  const websocketPaths = new Set<string>();
-  const hookNames = new Set(["onRequest", "onError", "onStop"]);
   for (const statement of sourceFile.statements) {
     if (!ts.isExpressionStatement(statement) || !ts.isCallExpression(statement.expression)) continue;
     const call = statement.expression;
@@ -1197,71 +1359,20 @@ const parseRuntime = (sourceFile: ts.SourceFile, appName: string) => {
       call.expression.expression.text !== appName
     ) continue;
     const name = call.expression.name.text;
-    if (!hookNames.has(name) && name !== "ws") continue;
+    if (!hookNames.has(name)) continue;
     directCalls.add(call);
-    if (hookNames.has(name)) {
-      const handler = call.arguments[0];
-      if (!isHandler(handler)) {
-        throw new CompileError(
-          "ORVOX_INLINE_HOOK_REQUIRED",
-          `${name}() handlers must be inline arrow or function expressions.`,
-        );
-      }
-      if (hooks[name as "onRequest" | "onError" | "onStop"]) {
-        throw new CompileError("ORVOX_DUPLICATE_HOOK", `Duplicate ${name}() hook.`);
-      }
-      hooks[name as "onRequest" | "onError" | "onStop"] = handler;
-      continue;
-    }
-
-    const path = literalText(
-      call.arguments[0],
-      "ORVOX_LITERAL_PATH_REQUIRED",
-      "WebSocket paths must be string literals.",
-    );
-    validatePath(path);
-    if (pathParams(path).length) {
+    const handler = call.arguments[0];
+    if (!isHandler(handler)) {
       throw new CompileError(
-        "ORVOX_STATIC_WEBSOCKET_PATH_REQUIRED",
-        "WebSocket paths cannot contain parameters in v0.1.",
+        "ORVOX_INLINE_HOOK_REQUIRED",
+        `${name}() handlers must be inline arrow or function expressions.`,
+        locate(call),
       );
     }
-    if (websocketPaths.has(path)) {
-      throw new CompileError("ORVOX_DUPLICATE_WEBSOCKET", `Duplicate WebSocket route: "${path}".`);
+    if (hooks[name as "onRequest" | "onError" | "onStop"]) {
+      throw new CompileError("ORVOX_DUPLICATE_HOOK", `Duplicate ${name}() hook.`, locate(call));
     }
-    websocketPaths.add(path);
-    const handlersInput = call.arguments[1] && unwrap(call.arguments[1]);
-    if (!handlersInput || !ts.isObjectLiteralExpression(handlersInput)) {
-      throw new CompileError("ORVOX_STATIC_WEBSOCKET_REQUIRED", "WebSocket handlers must be an object literal.");
-    }
-    const handlers = new Map<string, HandlerNode>();
-    for (const property of handlersInput.properties) {
-      if (
-        !ts.isPropertyAssignment(property) ||
-        (!ts.isIdentifier(property.name) && !ts.isStringLiteralLike(property.name)) ||
-        !["open", "message", "close"].includes(property.name.text) ||
-        !isHandler(property.initializer)
-      ) {
-        throw new CompileError(
-          "ORVOX_STATIC_WEBSOCKET_REQUIRED",
-          "WebSocket open, message, and close handlers must be inline functions.",
-        );
-      }
-      if (handlers.has(property.name.text)) {
-        throw new CompileError("ORVOX_WEBSOCKET_HANDLER", `Duplicate WebSocket ${property.name.text} handler.`);
-      }
-      handlers.set(property.name.text, property.initializer);
-    }
-    const message = handlers.get("message");
-    if (!message) {
-      throw new CompileError("ORVOX_WEBSOCKET_HANDLER", "WebSocket routes require a message handler.");
-    }
-    websockets.push({
-      path,
-      message,
-      ...(handlers.get("open") ? { open: handlers.get("open")! } : {}),
-      ...(handlers.get("close") ? { close: handlers.get("close")! } : {}),
-    });
+    hooks[name as "onRequest" | "onError" | "onStop"] = handler;
   }
 
   const inspectNested = (node: ts.Node) => {
@@ -1270,18 +1381,19 @@ const parseRuntime = (sourceFile: ts.SourceFile, appName: string) => {
       ts.isPropertyAccessExpression(node.expression) &&
       ts.isIdentifier(node.expression.expression) &&
       node.expression.expression.text === appName &&
-      (hookNames.has(node.expression.name.text) || node.expression.name.text === "ws") &&
+      hookNames.has(node.expression.name.text) &&
       !directCalls.has(node)
     ) {
       throw new CompileError(
         "ORVOX_STATIC_DSL_REQUIRED",
-        "Hooks and WebSocket routes must be registered as top-level statements.",
+        "Hooks must be registered as top-level statements.",
+        locate(node),
       );
     }
     ts.forEachChild(node, inspectNested);
   };
   inspectNested(sourceFile);
-  return { hooks, websockets };
+  return hooks;
 };
 
 const isDefaultAppExport = (statement: ts.Statement, appName: string) =>
@@ -1669,6 +1781,7 @@ const retainedSource = (
         throw new CompileError(
           "ORVOX_STATIC_DSL_REQUIRED",
           `"${name}" is declared in both ${existing.file} and ${file.fileName}; the inlined code cannot say which one it meant. Rename one of them.`,
+          locate(provides.get(name)!),
         );
       }
       // Already there -- unless what is there is a type and this is not.
@@ -1858,18 +1971,20 @@ const valueForContextKey = (
 };
 
 const contextLiteral = (
-  route: CompiledRoute,
+  plan: RequestPlan,
+  reads: ContextReads,
   req: string,
   server: string,
   extensions: ReadonlyMap<string, string> = new Map(),
 ) => {
-  const properties = [route.paramsSchema ? "params: __orvoxParams" : `params: ${req}.params`];
-  if (route.needs.body) properties.push("body: __orvoxBody");
-  if (route.needs.query) properties.push("query: __orvoxQuery");
-  if (route.needs.headers) properties.push("headers: __orvoxHeaders");
-  if (route.needs.cookies) properties.push("cookies: __orvoxCookies");
-  if (route.needs.rawRequest) properties.push(`request: ${req}`);
-  if (route.needs.server) properties.push(`server: ${server}`);
+  const properties: string[] = [];
+  if (reads.params) properties.push(plan.paramsSchema ? "params: __orvoxParams" : `params: ${req}.params`);
+  if (reads.body) properties.push(plan.needs.body ? "body: __orvoxBody" : "body: undefined");
+  if (reads.query) properties.push("query: __orvoxQuery");
+  if (reads.headers) properties.push("headers: __orvoxHeaders");
+  if (reads.cookies) properties.push("cookies: __orvoxCookies");
+  if (reads.rawRequest) properties.push(`request: ${req}`);
+  if (reads.server) properties.push(`server: ${server}`);
   for (const [name, value] of extensions) {
     properties.push(`${JSON.stringify(name)}: ${value}`);
   }
@@ -1888,7 +2003,7 @@ const bindingInfo = (
   if (ts.isIdentifier(parameter.name)) {
     const req = parameter.name.text === "req" ? "__orvoxRequest" : "req";
     const server = parameter.name.text === "server" ? "__orvoxServer" : "server";
-    const context = contextLiteral(route, req, server, extensions);
+    const context = contextLiteral(route, { ...route.needs, params: true }, req, server, extensions);
     return {
       lines: [`const ${parameter.name.text} = ${context};`],
       context,
@@ -1929,9 +2044,15 @@ const bindingInfo = (
   };
 };
 
-const requestPrelude = (route: CompiledRoute, req: string, headers = "") => {
+const SECTIONS = ["body", "params", "query", "headers", "cookies"] as const;
+
+/** The lines that produce each part of the request a route reads. */
+const requestSections = (route: RequestPlan, req: string, headers = "") => {
   const suffix = headers ? `, ${headers}` : "";
-  const lines: string[] = [];
+  const sections: Record<(typeof SECTIONS)[number], string[]> = {
+    body: [], params: [], query: [], headers: [], cookies: [],
+  };
+  let lines = sections.body;
   if (route.needs.body) {
     if (route.schema) {
       lines.push(`const __orvoxContentType = ${req}.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();`);
@@ -1947,6 +2068,7 @@ const requestPrelude = (route: CompiledRoute, req: string, headers = "") => {
     lines.push("}");
     if (route.schema) lines.push(...emitValidation(route.schema, "__orvoxBody", headers));
   }
+  lines = sections.params;
   if (route.paramsSchema) {
     lines.push(...emitStringMapValidation(
       route.paramsSchema,
@@ -1956,13 +2078,14 @@ const requestPrelude = (route: CompiledRoute, req: string, headers = "") => {
       "path param",
     ));
   }
+  lines = sections.query;
   if (route.needs.query) {
     if (route.querySchema) {
       lines.push(`const __orvoxSearch = new URL(${req}.url).searchParams;`);
       lines.push(...emitStringMapValidation(
         route.querySchema,
         "__orvoxQuery",
-        name => `__orvoxSearch.get(${JSON.stringify(name)})`,
+        (name, all) => `__orvoxSearch.${all ? "getAll" : "get"}(${JSON.stringify(name)})`,
         headers,
       ));
     } else {
@@ -1971,6 +2094,7 @@ const requestPrelude = (route: CompiledRoute, req: string, headers = "") => {
       );
     }
   }
+  lines = sections.headers;
   if (route.needs.headers) {
     if (route.needs.headers.includes("*")) {
       lines.push(
@@ -1983,11 +2107,11 @@ const requestPrelude = (route: CompiledRoute, req: string, headers = "") => {
       lines.push(`const __orvoxHeaders = { ${entries.join(", ")} };`);
     }
   }
-  if (route.needs.cookies) lines.push(`const __orvoxCookies = ${req}.cookies;`);
-  return lines;
+  if (route.needs.cookies) sections.cookies.push(`const __orvoxCookies = ${req}.cookies;`);
+  return sections;
 };
 
-const responseHeaders = (route: CompiledRoute) => {
+const responseHeaders = (route: RequestPlan) => {
   const headers = new Map<string, string>();
   for (const middleware of route.middlewareNodes) {
     if (middleware.kind === "header") headers.set(middleware.name, middleware.value);
@@ -2003,8 +2127,13 @@ const setResponseHeaders = (
   ([name, value]) => `${spaces}${response}.headers.set(${JSON.stringify(name)}, ${JSON.stringify(value)});`,
 );
 
-const generateMiddlewarePrelude = (
-  route: CompiledRoute,
+/**
+ * Middleware in declared order, with each part of the request produced just
+ * before the first thing that reads it. A guard on a header therefore answers
+ * before the body is parsed: a stranger is told 401, not which field they missed.
+ */
+const generatePrelude = (
+  route: RequestPlan,
   req: string,
   server: string,
   print: (node: ts.Node) => string,
@@ -2012,13 +2141,28 @@ const generateMiddlewarePrelude = (
   const lines: string[] = [];
   const extensions = new Map<string, string>();
   const headers = responseHeaders(route);
+  const sections = requestSections(
+    route,
+    req,
+    headers.size ? JSON.stringify(Object.fromEntries(headers)) : "",
+  );
+  const produce = (reads?: ContextReads) => {
+    for (const section of SECTIONS) {
+      if (!reads || reads[section]) lines.push(...sections[section].splice(0));
+    }
+  };
   let index = 0;
   for (const middleware of route.middlewareNodes) {
     if (middleware.kind === "header") continue;
-    const context = contextLiteral(route, req, server, extensions);
+    produce(middleware.reads);
+    const call = callWith(
+      middleware.handler,
+      print(middleware.handler),
+      contextLiteral(route, middleware.reads, req, server, extensions),
+    );
     if (middleware.kind === "guard") {
       const result = `__orvoxGuard${index++}`;
-      lines.push(`const ${result} = await (${print(middleware.handler)})(${context});`);
+      lines.push(`const ${result} = await ${call};`);
       lines.push(`if (${result} instanceof Response) {`);
       lines.push(...setResponseHeaders(result, headers, "  "));
       lines.push(`  return ${result};`);
@@ -2026,13 +2170,14 @@ const generateMiddlewarePrelude = (
       continue;
     }
     const result = `__orvoxDerived${index++}`;
-    lines.push(`const ${result} = await (${print(middleware.handler)})(${context});`);
+    lines.push(`const ${result} = await ${call};`);
     for (const key of middleware.keys) {
       const value = `__orvoxExtension${index++}`;
       lines.push(`const ${value} = ${result}[${JSON.stringify(key)}];`);
       extensions.set(key, value);
     }
   }
+  produce();
   return { lines, extensions };
 };
 
@@ -2103,15 +2248,9 @@ const generateRouteMethod = (
   }
 
   const baseBinding = bindingInfo(route.handler, route);
-  const middleware = generateMiddlewarePrelude(
-    route,
-    baseBinding.req,
-    baseBinding.server,
-    print,
-  );
-  const binding = bindingInfo(route.handler, route, middleware.extensions);
+  const prelude = generatePrelude(route, baseBinding.req, baseBinding.server, print);
+  const binding = bindingInfo(route.handler, route, prelude.extensions);
   const args = methodArguments(route, binding.req, binding.server) || (onRequest ? binding.req : "");
-  const prelude = requestPrelude(route, binding.req, headersLiteral);
   const hookPrelude = onRequest
     ? [`await ${callWith(onRequest, print(onRequest), binding.req)};`]
     : [];
@@ -2129,8 +2268,7 @@ const generateRouteMethod = (
       code: [
         `async ${route.method}(${args}) {`,
         ...hookPrelude.map(line => `  ${line}`),
-        ...prelude.map(line => `  ${line}`),
-        ...middleware.lines.map(line => `  ${line}`),
+        ...prelude.lines.map(line => `  ${line}`),
         ...finish(`__orvoxResponse(await (${print(route.handler)})(${callArg}))`).map(line => `  ${line}`),
         "},",
       ].join("\n"),
@@ -2167,8 +2305,7 @@ const generateRouteMethod = (
     code: [
       `${isAsync ? "async " : ""}${route.method}(${args}) {`,
       ...hookPrelude.map(line => `  ${line}`),
-      ...prelude.map(line => `  ${line}`),
-      ...middleware.lines.map(line => `  ${line}`),
+      ...prelude.lines.map(line => `  ${line}`),
       ...binding.lines.map(line => `  ${line}`),
       ...finish(response).map(line => `  ${line}`),
       "},",
@@ -2251,7 +2388,7 @@ const generateOpenAPI = (routes: CompiledRoute[], info: OpenAPIDocument["info"])
             name: property.name,
             in: "query",
             required: property.required,
-            schema: schemaToOpenAPI(property.schema),
+            schema: propertyToOpenAPI(property),
           }))
         : []),
     ];
@@ -2270,7 +2407,7 @@ const generateOpenAPI = (routes: CompiledRoute[], info: OpenAPIDocument["info"])
         ...(route.responseSchema
           ? {
               content: {
-                "application/json": { schema: schemaToOpenAPI(route.responseSchema) },
+                "application/json": { schema: schemaToOpenAPI(route.responseSchema, false) },
               },
             }
           : {}),
@@ -2334,11 +2471,19 @@ const generateCode = (
     }
     const websocket = websocketByPath.get(path);
     if (websocket) {
-      const async = hooks.onRequest ? "async " : "";
-      routeLines.push(`      ${async}GET(req, server) {`);
+      const { route: socket, index } = websocket;
+      const prelude = generatePrelude(socket, "req", "server", print);
+      const headers = responseHeaders(socket);
+      const data = [
+        `__orvoxRoute: ${index}`,
+        ...[...prelude.extensions].map(([name, value]) => `${JSON.stringify(name)}: ${value}`),
+      ];
+      const async = hooks.onRequest || socket.middlewareNodes.some(item => item.kind !== "header");
+      routeLines.push(`      ${async ? "async " : ""}GET(req, server) {`);
       if (hooks.onRequest) routeLines.push(`        await ${callWith(hooks.onRequest, print(hooks.onRequest), "req")};`);
-      routeLines.push(`        if (server.upgrade(req, { data: { route: ${websocket.index} } })) return;`);
-      routeLines.push(`        return new Response("WebSocket Upgrade Required", { status: 426 });`);
+      if (prelude.lines.length) routeLines.push(indent(prelude.lines.join("\n"), 8));
+      routeLines.push(`        if (server.upgrade(req, { data: { ${data.join(", ")} } })) return;`);
+      routeLines.push(`        return new Response("WebSocket Upgrade Required", { status: 426${headers.size ? `, headers: ${JSON.stringify(Object.fromEntries(headers))}` : ""} });`);
       routeLines.push("      },");
     }
     routeLines.push("    },");
@@ -2388,17 +2533,19 @@ const generateCode = (
         .filter((item): item is { handler: HandlerNode; index: number } => !!item.handler);
       if (!handlers.length) return;
       websocketLines.push(`    ${name}(${parameters}) {`);
-      websocketLines.push("      switch (ws.data.route) {");
+      websocketLines.push("      switch (ws.data.__orvoxRoute) {");
       for (const { handler, index } of handlers) {
         // The return is discarded rather than returned: Bun types these as
         // `void`, and socket.send() answers with the byte count.
-        websocketLines.push(`        case ${index}: { (${print(handler)})(${argumentList}); return; }`);
+        websocketLines.push(`        case ${index}: { ${callWith(handler, print(handler), argumentList)}; return; }`);
       }
       websocketLines.push("      }");
       websocketLines.push("    },");
     };
     websocketLines.push("  websocket: {");
-    websocketLines.push("    data: {} as { route: number },");
+    const derives = websockets.some(route =>
+      route.middlewareNodes.some(middleware => middleware.kind === "derive"));
+    websocketLines.push(`    data: {} as { __orvoxRoute: number${derives ? "; [derived: string]: any" : ""} },`);
     event("open", "ws", "ws");
     event("message", "ws, message", "ws, message");
     event("close", "ws, code, reason", "ws, code, reason");
@@ -2496,6 +2643,7 @@ const withImportContext = <T>(modules: Modules, run: () => T): T => {
     throw new CompileError(
       error.code,
       `"${name}" is imported from "${specifier}", which could not be read.`,
+      error.location,
     );
   }
 };
@@ -2513,22 +2661,14 @@ export function compileSource(
     true,
     ts.ScriptKind.TS,
   );
-  const parseDiagnostics = (
-    sourceFile as ts.SourceFile & { parseDiagnostics?: ts.Diagnostic[] }
-  ).parseDiagnostics;
-  if (parseDiagnostics?.length) {
-    throw new CompileError(
-      "ORVOX_PARSE_ERROR",
-      ts.flattenDiagnosticMessageText(parseDiagnostics[0]!.messageText, "\n"),
-    );
-  }
+  refuseSyntaxErrors(sourceFile);
 
   const appName = findAppName(sourceFile);
   const warnings: AnalysisWarning[] = [];
   const modules = createModules(sourceFile, options.readModule);
   const parsed = withImportContext(modules, () =>
     parseRoutes(sourceFile, appName, warnings, modules));
-  const { routes, globalHeaders, usedSchemas } = parsed;
+  const { routes, websockets, globalHeaders, usedSchemas } = parsed;
 
   // `Infer<typeof S>` is a type-only use of a schema that has otherwise been
   // compiled into checks. Spelling the type out is what lets S be erased.
@@ -2556,7 +2696,7 @@ export function compileSource(
     }
     return types;
   };
-  const { hooks, websockets } = parseRuntime(sourceFile, appName);
+  const hooks = parseRuntime(sourceFile, appName);
   if (!routes.length && !websockets.length) {
     throw new CompileError("ORVOX_ROUTE_REQUIRED", "No routes were found.");
   }
@@ -2565,16 +2705,14 @@ export function compileSource(
       throw new CompileError(
         "ORVOX_DUPLICATE_ROUTE",
         `Duplicate route: GET "${websocket.path}".`,
+        locate(websocket.message),
       );
     }
   }
   const printedNodes: ts.Node[] = [
-    ...routes.flatMap(route => [
-      route.handler,
-      ...route.middlewareNodes.flatMap(middleware =>
-        middleware.kind === "header" ? [] : [middleware.handler],
-      ),
-    ]),
+    ...routes.map(route => route.handler),
+    ...[...routes, ...websockets].flatMap(plan => plan.middlewareNodes.flatMap(middleware =>
+      middleware.kind === "header" ? [] : [middleware.handler])),
     ...websockets.flatMap(socket =>
       [socket.open, socket.message, socket.close].filter(handler => !!handler),
     ),

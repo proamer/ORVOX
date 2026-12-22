@@ -44,7 +44,16 @@ what each route pulls off the request, which is usually where a surprise is hidi
 
 ## When a build fails
 
-Failures carry an `ORVOX_*` code. The common ones:
+Failures print where they are, then an `ORVOX_*` code:
+
+```
+src/app.ts:12:26 ORVOX_UNSUPPORTED_CONTEXT: Context property "usr" is not declared by this route.
+
+  12 | app.get("/me", ({ query, usr }) => usr);
+                                ^
+```
+
+The common ones:
 
 | Code | Fix |
 | --- | --- |

@@ -86,14 +86,19 @@ export type OrvoxOptions = Readonly<{
  * count -- which made the obvious `open: socket => socket.send("ready")` fail
  * to typecheck.
  */
-export type WebSocketRoute = Readonly<{
-  open?: (socket: ServerWebSocket<unknown>) => unknown;
+export type WebSocketRoute<Data = unknown, Use = undefined> = Readonly<{
+  /**
+   * Runs before the upgrade: a guard's `Response` refuses the connection, and
+   * whatever a derive returns is on `socket.data` for as long as it stays open.
+   */
+  use?: Use;
+  open?: (socket: ServerWebSocket<Data>) => unknown;
   message: (
-    socket: ServerWebSocket<unknown>,
+    socket: ServerWebSocket<Data>,
     message: string | Buffer<ArrayBuffer>,
   ) => unknown;
   close?: (
-    socket: ServerWebSocket<unknown>,
+    socket: ServerWebSocket<Data>,
     code: number,
     reason: string,
   ) => unknown;
@@ -318,7 +323,10 @@ export interface OrvoxApp<
   onRequest(handler: (request: BunRequest<string>) => unknown): this;
   onError(handler: (error: Error) => unknown | Promise<unknown>): this;
   onStop(handler: (server: Server<unknown>) => unknown): this;
-  ws<const Path extends string>(path: Path, handlers: WebSocketRoute): this;
+  ws<const Path extends string, const Use extends MiddlewareInput | undefined>(
+    path: Path,
+    handlers: WebSocketRoute<Extension & UseExtension<Use>, Use>,
+  ): this;
 }
 
 export function header(name: string, value: string): HeaderMiddleware {

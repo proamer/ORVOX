@@ -91,6 +91,10 @@ test("tasks runs handlers that live in another file", async () => {
   expect(await (await fetch(new URL("/v1/tasks/1", url), { headers: key })).json())
     .toMatchObject({ id: 1 });
   expect((await fetch(new URL("/v1/tasks/999", url), { headers: key })).status).toBe(404);
+  // no limit sent, so the declared default is what reaches the query
+  expect(await (await fetch(new URL("/v1/tasks", url), { headers: key })).json())
+    .toMatchObject([{ id: 1, points: 5 }]);
+  expect((await fetch(new URL("/v1/tasks?limit=0", url), { headers: key })).status).toBe(400);
 
   const moved = await fetch(new URL("/v1/tasks/1/move", url), send(
     { to: "doing", assignee: "amp" },
@@ -124,7 +128,7 @@ test("media handles bytes, a stream, and a socket", async () => {
   expect(events.headers.get("content-type")).toBe("text/event-stream");
   expect(await events.text()).toContain("data: tick 3");
 
-  const socket = new WebSocket(`${url.href.replace("http", "ws")}echo`);
+  const socket = new WebSocket(`${url.href.replace("http", "ws")}echo?name=amp`);
   const seen: string[] = [];
   await new Promise<void>((done, fail) => {
     const timer = setTimeout(() => fail(new Error("websocket timed out")), 5000);
@@ -142,7 +146,7 @@ test("media handles bytes, a stream, and a socket", async () => {
       fail(new Error("websocket errored"));
     });
   });
-  expect(seen).toEqual(["ready", "echo:hi"]);
+  expect(seen).toEqual(["ready", "amp:hi"]);
 });
 
 test("every example compiles to a file that type-checks on its own", async () => {

@@ -1,8 +1,19 @@
 import ts from "typescript";
+import { at } from "./errors.ts";
 import type { Modules } from "./modules.ts";
 
+type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
+
+type StringIR = {
+  kind: "string";
+  min?: number;
+  max?: number;
+  pattern?: { source: string; flags: string };
+  format?: string;
+};
+
 export type SchemaIR =
-  | { kind: "string"; min?: number; max?: number }
+  | StringIR
   | { kind: "integer"; min?: number; max?: number }
   | { kind: "number"; min?: number; max?: number }
   | { kind: "boolean" }
@@ -10,11 +21,22 @@ export type SchemaIR =
   | { kind: "enum"; values: Array<string | number | boolean> }
   | { kind: "union"; tag: string; branches: SchemaIR[] }
   | { kind: "optional"; inner: SchemaIR }
+  | { kind: "nullable"; inner: SchemaIR }
+  | { kind: "default"; inner: SchemaIR; value: Json }
   | { kind: "array"; items: SchemaIR; min?: number; max?: number }
   | {
       kind: "object";
-      properties: Array<{ name: string; required: boolean; schema: SchemaIR }>;
+      properties: PropertyIR[];
     };
+
+type PropertyIR = {
+  name: string;
+  /** Whether the sender has to include it. A default makes this false. */
+  required: boolean;
+  schema: SchemaIR;
+  /** Wrapped, because `null` is a default too. */
+  default?: { value: Json };
+};
 
 type Fail = (code: string, message: string) => never;
 
@@ -54,17 +76,100 @@ const literalValue = (input: ts.Expression | undefined) => {
   return value !== undefined && Number.isFinite(value) ? value : undefined;
 };
 
+/**
+ * What each format accepts. `matches` never backtracks over more than one label
+ * or field, so a hostile string costs its own length. `also` covers what a
+ * pattern cannot: a date that exists, and what URL itself takes.
+ */
+const formats: Record<string, { matches: string; label: string; also?: (value: string) => string }> = {
+  email: {
+    label: "an email address",
+    matches: "/^[\\w.!#$%&'*+/=?^`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/",
+  },
+  uuid: {
+    label: "a UUID",
+    matches: "/^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$/",
+  },
+  date: {
+    label: "a date (YYYY-MM-DD)",
+    matches: "/^\\d{4}-\\d{2}-\\d{2}$/",
+    // February 30th parses, as March 2nd, so it has to come back unchanged.
+    also: value => `new Date(${value}).toJSON()?.slice(0, 10) === ${value}`,
+  },
+  "date-time": {
+    label: "a date and time with an offset (RFC 3339)",
+    matches: "/^\\d{4}-\\d{2}-\\d{2}T(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|[+-](?:[01]\\d|2[0-3]):[0-5]\\d)$/",
+    also: value => `new Date(${value}.slice(0, 10)).toJSON()?.slice(0, 10) === ${value}.slice(0, 10)`,
+  },
+  uri: {
+    label: "an absolute URI",
+    matches: "/^[a-zA-Z][a-zA-Z0-9+.-]*:\\S+$/",
+    also: value => `URL.canParse(${value})`,
+  },
+};
+
+const parsePattern = (input: ts.Expression, fail: Fail): StringIR["pattern"] => {
+  input = unwrap(input);
+  if (!ts.isRegularExpressionLiteral(input)) {
+    return fail("ORVOX_STATIC_SCHEMA_REQUIRED", 'Schema option "pattern" must be a regular expression literal.');
+  }
+  const end = input.text.lastIndexOf("/");
+  const source = input.text.slice(1, end);
+  const flags = input.text.slice(end + 1);
+  if (flags !== "" && flags !== "u") {
+    return fail(
+      "ORVOX_SCHEMA_OPTION",
+      `Schema option "pattern" cannot use the flag "${flags}"; openapi.json has nowhere to say so. Spell it out in the pattern.`,
+    );
+  }
+  try {
+    new RegExp(source, flags);
+  } catch (error) {
+    return fail("ORVOX_SCHEMA_OPTION", `Schema option "pattern" is not valid: ${(error as Error).message}`);
+  }
+  return { source, flags };
+};
+
+/** `undefined` when it is not a literal, since `null` is one. */
+const jsonLiteral = (input: ts.Expression): Json | undefined => {
+  input = unwrap(input);
+  if (input.kind === ts.SyntaxKind.NullKeyword) return null;
+  if (ts.isArrayLiteralExpression(input)) {
+    const items = input.elements.map(jsonLiteral);
+    return items.includes(undefined) ? undefined : items as Json[];
+  }
+  if (ts.isObjectLiteralExpression(input)) {
+    const result: { [key: string]: Json } = {};
+    for (const property of input.properties) {
+      if (
+        !ts.isPropertyAssignment(property) ||
+        (!ts.isIdentifier(property.name) && !ts.isStringLiteralLike(property.name)) ||
+        property.name.text === "__proto__"
+      ) return undefined;
+      const value = jsonLiteral(property.initializer);
+      if (value === undefined) return undefined;
+      result[property.name.text] = value;
+    }
+    return result;
+  }
+  return literalValue(input);
+};
+
+export const MISPLACED_DEFAULT =
+  "t.default() fills in a missing t.object() property, so that is the only place it can go.";
+
 const parseBounds = (
   input: ts.Expression | undefined,
   fail: Fail,
   fractional = false,
-): { min?: number; max?: number } => {
+  text = false,
+): Omit<StringIR, "kind"> => {
   if (!input) return {};
   input = unwrap(input);
   if (!ts.isObjectLiteralExpression(input)) {
     return fail("ORVOX_STATIC_SCHEMA_REQUIRED", "Schema options must be object literals.");
   }
-  const result: { min?: number; max?: number } = {};
+  const result: Omit<StringIR, "kind"> = {};
   for (const property of input.properties) {
     if (
       !ts.isPropertyAssignment(property) ||
@@ -73,6 +178,21 @@ const parseBounds = (
       return fail("ORVOX_STATIC_SCHEMA_REQUIRED", "Schema options must use static properties.");
     }
     const name = property.name.text;
+    if (text && name === "pattern") {
+      result.pattern = parsePattern(property.initializer, fail)!;
+      continue;
+    }
+    if (text && name === "format") {
+      const format = literalValue(property.initializer);
+      if (typeof format !== "string" || !Object.hasOwn(formats, format)) {
+        return fail(
+          "ORVOX_SCHEMA_OPTION",
+          `Schema option "format" must be one of ${Object.keys(formats).map(item => JSON.stringify(item)).join(", ")}.`,
+        );
+      }
+      result.format = format;
+      continue;
+    }
     if (name !== "min" && name !== "max") {
       return fail("ORVOX_SCHEMA_OPTION", `Unsupported schema option "${name}".`);
     }
@@ -91,17 +211,30 @@ const parseBounds = (
   return result;
 };
 
-export function parseSchemaExpression(
+export const parseSchemaExpression = (
   input: ts.Expression,
   modules: Modules,
   /** Entry-file names consumed here, so their declarations can be erased. */
   usedDeclarations: Set<string>,
   fail: Fail,
   resolving = new Set<ts.Node>(),
+): SchemaIR =>
+  at(input, () => readSchema(input, modules, usedDeclarations, fail, resolving));
+
+function readSchema(
+  input: ts.Expression,
+  modules: Modules,
+  usedDeclarations: Set<string>,
+  fail: Fail,
+  resolving: Set<ts.Node>,
 ): SchemaIR {
   input = unwrap(input);
-  const nested = (inner: ts.Expression) =>
+  const anywhere = (inner: ts.Expression) =>
     parseSchemaExpression(inner, modules, usedDeclarations, fail, resolving);
+  const nested = (inner: ts.Expression) => {
+    const schema = anywhere(inner);
+    return schema.kind === "default" ? fail("ORVOX_SCHEMA_OPTION", MISPLACED_DEFAULT) : schema;
+  };
   if (modules.isReference(input)) {
     const name = input.getText();
     const initializer = modules.initializer(input);
@@ -113,7 +246,7 @@ export function parseSchemaExpression(
     }
     if (input.getSourceFile() === modules.entry) usedDeclarations.add(name);
     resolving.add(initializer);
-    const schema = nested(initializer);
+    const schema = anywhere(initializer);
     resolving.delete(initializer);
     return schema;
   }
@@ -126,8 +259,9 @@ export function parseSchemaExpression(
   }
   const method = input.expression.name.text;
   if (method === "string" || method === "int") {
-    const bounds = parseBounds(input.arguments[0], fail);
-    return { kind: method === "int" ? "integer" : "string", ...bounds };
+    return method === "int"
+      ? { kind: "integer", ...parseBounds(input.arguments[0], fail) }
+      : { kind: "string", ...parseBounds(input.arguments[0], fail, false, true) };
   }
   if (method === "boolean") {
     if (input.arguments.length) return fail("ORVOX_SCHEMA_ARGUMENT", "t.boolean() takes no arguments.");
@@ -140,6 +274,30 @@ export function parseSchemaExpression(
       kind: "optional",
       inner: nested(inner),
     };
+  }
+  if (method === "nullable") {
+    if (!input.arguments[0]) return fail("ORVOX_SCHEMA_ARGUMENT", "t.nullable() requires a schema.");
+    const inner = nested(input.arguments[0]);
+    if (inner.kind === "optional") {
+      return fail("ORVOX_SCHEMA_OPTION", "t.nullable() cannot wrap t.optional(); write t.optional(t.nullable(...)).");
+    }
+    return { kind: "nullable", inner };
+  }
+  if (method === "default") {
+    if (input.arguments.length !== 2) {
+      return fail("ORVOX_SCHEMA_ARGUMENT", "t.default() requires a schema and a value.");
+    }
+    const inner = nested(input.arguments[0]!);
+    if (inner.kind === "optional") {
+      return fail("ORVOX_SCHEMA_OPTION", "t.default() already covers a missing value, so it cannot wrap t.optional().");
+    }
+    const value = jsonLiteral(input.arguments[1]!);
+    if (value === undefined) {
+      return fail("ORVOX_STATIC_SCHEMA_REQUIRED", "t.default() requires a literal value: JSON the compiler can read without running it.");
+    }
+    const issue = validateNow(inner, value);
+    if (issue) return fail("ORVOX_SCHEMA_OPTION", `t.default() value does not satisfy its own schema. ${issue}`);
+    return { kind: "default", inner, value };
   }
   if (method === "number") {
     return { kind: "number", ...parseBounds(input.arguments[0], fail, true) };
@@ -218,7 +376,7 @@ export function parseSchemaExpression(
     if (!shape || !ts.isObjectLiteralExpression(shape)) {
       return fail("ORVOX_STATIC_SCHEMA_REQUIRED", "t.object() requires an object literal.");
     }
-    const properties: Array<{ name: string; required: boolean; schema: SchemaIR }> = [];
+    const properties: PropertyIR[] = [];
     for (const property of shape.properties) {
       if (
         !ts.isPropertyAssignment(property) ||
@@ -230,18 +388,60 @@ export function parseSchemaExpression(
       if (properties.some(item => item.name === name)) {
         return fail("ORVOX_SCHEMA_PROPERTY", `Duplicate schema property "${name}".`);
       }
-      const schema = nested(property.initializer);
-      properties.push(schema.kind === "optional"
-        ? { name, required: false, schema: schema.inner }
-        : { name, required: true, schema });
+      const schema = anywhere(property.initializer);
+      if (schema.kind === "optional") properties.push({ name, required: false, schema: schema.inner });
+      else if (schema.kind === "default") {
+        properties.push({ name, required: false, schema: schema.inner, default: { value: schema.value } });
+      } else properties.push({ name, required: true, schema });
     }
     return { kind: "object", properties };
   }
   return fail("ORVOX_SCHEMA_BUILDER", `Unsupported schema builder "t.${method}".`);
 }
 
+/** Whether one string on the wire can stand for it, which is all a URL has. */
+export const isWireValue = (schema: SchemaIR) =>
+  ["string", "integer", "number", "boolean", "literal", "enum"].includes(schema.kind);
+
 const propertyPath = (name: string) =>
   /^[A-Za-z_$][\w$]*$/.test(name) ? `.${name}` : `[${JSON.stringify(name)}]`;
+
+/** Length, pattern, and format: what a string is held to wherever it came from. */
+const stringChecks = (
+  schema: StringIR,
+  value: string,
+  invalid: (code: string, message: string) => string,
+) => {
+  const lines: string[] = [];
+  if (schema.min !== undefined) {
+    lines.push(`if (${value}.length < ${schema.min}) ${invalid("min_length", `Expected at least ${schema.min} character${schema.min === 1 ? "" : "s"}.`)}`);
+  }
+  if (schema.max !== undefined) {
+    lines.push(`if (${value}.length > ${schema.max}) ${invalid("max_length", `Expected at most ${schema.max} character${schema.max === 1 ? "" : "s"}.`)}`);
+  }
+  if (schema.pattern) {
+    const pattern = `/${schema.pattern.source}/${schema.pattern.flags}`;
+    lines.push(`if (!${pattern}.test(${value})) ${invalid("invalid_format", `Expected a string matching ${pattern}.`)}`);
+  }
+  if (schema.format) {
+    const { matches, also, label } = formats[schema.format]!;
+    const test = `${matches}.test(${value})`;
+    lines.push(`if (!${also ? `(${test} && ${also(value)})` : test}) ${invalid("invalid_format", `Expected ${label}.`)}`);
+  }
+  return lines;
+};
+
+/**
+ * The first complaint the emitted validator has about a value, at build time.
+ * Running that code rather than a second implementation of it means a default
+ * can never be something a client would be refused for sending.
+ */
+const validateNow = (schema: SchemaIR, value: Json): string | undefined =>
+  new Function(
+    "value",
+    "__orvoxValidationError",
+    ts.transpile(emitValidation(schema, "value").join("\n"), { target: ts.ScriptTarget.ESNext }),
+  )(value, (path: string, _code: string, message: string) => `${path}: ${message}`);
 
 export function emitValidation(schema: SchemaIR, value: string, headers = "") {
   let nextId = 0;
@@ -250,16 +450,10 @@ export function emitValidation(schema: SchemaIR, value: string, headers = "") {
     `return __orvoxValidationError(${path}, ${JSON.stringify(code)}, ${JSON.stringify(message)}${suffix});`;
   const emit = (current: SchemaIR, currentValue: string, path: string): string[] => {
     if (current.kind === "string") {
-      const lines = [
+      return [
         `if (typeof ${currentValue} !== "string") ${invalid(path, "invalid_type", "Expected a string.")}`,
+        ...stringChecks(current, currentValue, (code, message) => invalid(path, code, message)),
       ];
-      if (current.min !== undefined) {
-        lines.push(`if (${currentValue}.length < ${current.min}) ${invalid(path, "min_length", `Expected at least ${current.min} character${current.min === 1 ? "" : "s"}.`)}`);
-      }
-      if (current.max !== undefined) {
-        lines.push(`if (${currentValue}.length > ${current.max}) ${invalid(path, "max_length", `Expected at most ${current.max} character${current.max === 1 ? "" : "s"}.`)}`);
-      }
-      return lines;
     }
     if (current.kind === "integer") {
       const lines = [
@@ -321,6 +515,11 @@ export function emitValidation(schema: SchemaIR, value: string, headers = "") {
       const lines = emit(current.inner, currentValue, path);
       return [`if (${currentValue} !== undefined) {`, ...lines.map(line => `  ${line}`), "}"];
     }
+    if (current.kind === "nullable") {
+      const lines = emit(current.inner, currentValue, path);
+      return [`if (${currentValue} !== null) {`, ...lines.map(line => `  ${line}`), "}"];
+    }
+    if (current.kind === "default") throw new Error(MISPLACED_DEFAULT);
     if (current.kind === "array") {
       const lines = [
         `if (!Array.isArray(${currentValue})) ${invalid(path, "invalid_type", "Expected an array.")}`,
@@ -348,6 +547,14 @@ export function emitValidation(schema: SchemaIR, value: string, headers = "") {
         lines.push(`if (!Object.hasOwn(${object}, ${key})) ${invalid(propertyIssuePath, "required", "Required property is missing.")}`);
         lines.push(`const ${propertyValue}: unknown = ${object}[${key}];`);
         lines.push(...emit(property.schema, propertyValue, propertyIssuePath));
+      } else if (property.default) {
+        // Written out per request, so no two of them share an array.
+        lines.push(`if (!Object.hasOwn(${object}, ${key})) {`);
+        lines.push(`  ${object}[${key}] = ${JSON.stringify(property.default.value)};`);
+        lines.push("} else {");
+        lines.push(`  const ${propertyValue}: unknown = ${object}[${key}];`);
+        lines.push(...emit(property.schema, propertyValue, propertyIssuePath).map(line => `  ${line}`));
+        lines.push("}");
       } else {
         lines.push(`if (Object.hasOwn(${object}, ${key}) && ${object}[${key}] !== undefined) {`);
         lines.push(`  const ${propertyValue}: unknown = ${object}[${key}];`);
@@ -365,7 +572,17 @@ export function emitValidation(schema: SchemaIR, value: string, headers = "") {
   return emit(schema, value, JSON.stringify("$"));
 }
 
-export function schemaToOpenAPI(schema: SchemaIR): Record<string, unknown> {
+/** A property as the sender sees it: what may be left out, and what stands in for it. */
+export const propertyToOpenAPI = (property: PropertyIR) => ({
+  ...schemaToOpenAPI(property.schema),
+  ...(property.default ? { default: property.default.value } : {}),
+});
+
+/**
+ * `sent` is what a client may send; otherwise it is what a handler returns, where
+ * a property with a default is simply always there.
+ */
+export function schemaToOpenAPI(schema: SchemaIR, sent = true): Record<string, unknown> {
   if (schema.kind === "number") {
     return {
       type: "number",
@@ -377,7 +594,7 @@ export function schemaToOpenAPI(schema: SchemaIR): Record<string, unknown> {
   if (schema.kind === "enum") return { enum: [...schema.values] };
   if (schema.kind === "union") {
     return {
-      oneOf: schema.branches.map(schemaToOpenAPI),
+      oneOf: schema.branches.map(branch => schemaToOpenAPI(branch, sent)),
       discriminator: { propertyName: schema.tag },
     };
   }
@@ -386,6 +603,8 @@ export function schemaToOpenAPI(schema: SchemaIR): Record<string, unknown> {
       type: "string",
       ...(schema.min === undefined ? {} : { minLength: schema.min }),
       ...(schema.max === undefined ? {} : { maxLength: schema.max }),
+      ...(schema.pattern ? { pattern: schema.pattern.source } : {}),
+      ...(schema.format ? { format: schema.format } : {}),
     };
   }
   if (schema.kind === "integer") {
@@ -396,24 +615,29 @@ export function schemaToOpenAPI(schema: SchemaIR): Record<string, unknown> {
     };
   }
   if (schema.kind === "boolean") return { type: "boolean" };
-  if (schema.kind === "optional") return schemaToOpenAPI(schema.inner);
+  if (schema.kind === "optional" || schema.kind === "default") return schemaToOpenAPI(schema.inner, sent);
+  if (schema.kind === "nullable") {
+    return { anyOf: [schemaToOpenAPI(schema.inner, sent), { type: "null" }] };
+  }
   if (schema.kind === "array") {
     return {
       type: "array",
-      items: schemaToOpenAPI(schema.items),
+      items: schemaToOpenAPI(schema.items, sent),
       ...(schema.min === undefined ? {} : { minItems: schema.min }),
       ...(schema.max === undefined ? {} : { maxItems: schema.max }),
     };
   }
+  const required = schema.properties
+    .filter(property => property.required || (!sent && property.default))
+    .map(property => property.name);
   return {
     type: "object",
-    properties: Object.fromEntries(
-      schema.properties.map(property => [property.name, schemaToOpenAPI(property.schema)]),
-    ),
+    properties: Object.fromEntries(schema.properties.map(property => [
+      property.name,
+      sent ? propertyToOpenAPI(property) : schemaToOpenAPI(property.schema, sent),
+    ])),
     additionalProperties: false,
-    ...(!schema.properties.some(property => property.required)
-      ? {}
-      : { required: schema.properties.filter(property => property.required).map(property => property.name) }),
+    ...(required.length ? { required } : {}),
   };
 }
 
@@ -430,7 +654,7 @@ export function schemaToOpenAPI(schema: SchemaIR): Record<string, unknown> {
 export function emitStringMapValidation(
   schema: SchemaIR,
   target: string,
-  read: (name: string) => string,
+  read: (name: string, all: boolean) => string,
   headers = "",
   label = "query parameter",
 ) {
@@ -438,8 +662,61 @@ export function emitStringMapValidation(
     throw new Error("String map schemas must be objects.");
   }
   const suffix = headers ? `, ${headers}` : "";
-  const invalid = (name: string, code: string, message: string) =>
-    `return __orvoxValidationError(${JSON.stringify(`$.${name}`)}, ${JSON.stringify(code)}, ${JSON.stringify(message)}${suffix});`;
+  const invalid = (path: string, code: string, message: string) =>
+    `return __orvoxValidationError(${path}, ${JSON.stringify(code)}, ${JSON.stringify(message)}${suffix});`;
+
+  /** Checks one string and hands the value it stands for to `keep`. */
+  const convert = (
+    inner: SchemaIR,
+    raw: string,
+    path: string,
+    keep: (value: string) => string,
+  ): string[] => {
+    if (inner.kind === "string") {
+      return [
+        ...stringChecks(inner, raw, (code, message) => invalid(path, code, message)),
+        keep(raw),
+      ];
+    }
+    if (inner.kind === "integer" || inner.kind === "number") {
+      const number = `${raw}_n`;
+      const [test, expected] = inner.kind === "integer"
+        ? ["Number.isInteger", "Expected an integer."]
+        : ["Number.isFinite", "Expected a number."];
+      return [
+        `const ${number} = Number(${raw});`,
+        `if (${raw}.trim() === "" || !${test}(${number})) ${invalid(path, "invalid_type", expected!)}`,
+        ...(inner.min === undefined ? [] : [`if (${number} < ${inner.min}) ${invalid(path, "min_value", `Expected a value greater than or equal to ${inner.min}.`)}`]),
+        ...(inner.max === undefined ? [] : [`if (${number} > ${inner.max}) ${invalid(path, "max_value", `Expected a value less than or equal to ${inner.max}.`)}`]),
+        keep(number),
+      ];
+    }
+    if (inner.kind === "boolean") {
+      return [
+        `if (${raw} !== "true" && ${raw} !== "false") ${invalid(path, "invalid_type", "Expected true or false.")}`,
+        keep(`${raw} === "true"`),
+      ];
+    }
+    if (inner.kind !== "literal" && inner.kind !== "enum") {
+      throw new Error(`A ${label} must be a primitive, literal, or enum.`);
+    }
+    // The wire only carries strings, so each allowed value is matched by the
+    // text that would produce it and handed back as the declared type.
+    const values = inner.kind === "literal" ? [inner.value] : inner.values;
+    const arms = values.map(value => `${raw} === ${JSON.stringify(String(value))}`);
+    const named = values.map(value => JSON.stringify(value));
+    const mapped = values
+      .map((value, index) => `${arms[index]} ? ${JSON.stringify(value)}`)
+      .join(" : ");
+    return [
+      `if (!(${arms.join(" || ")})) ${invalid(
+        path,
+        "invalid_value",
+        values.length === 1 ? `Expected ${named[0]}.` : `Expected one of ${named.join(", ")}.`,
+      )}`,
+      keep(`${mapped} : ${raw}`),
+    ];
+  };
 
   // Built loose, then handed over under the type the schema describes -- the
   // handler destructures this, so `Record<string, unknown>` would make every
@@ -450,60 +727,35 @@ export function emitStringMapValidation(
     // parseSchemaExpression already unwraps t.optional() into required:false,
     // so property.schema is the primitive itself.
     const inner = property.schema;
-    if (!["string", "integer", "number", "boolean", "literal", "enum"].includes(inner.kind)) {
-      throw new Error(`A ${label} must be a primitive, literal, or enum.`);
-    }
     const raw = `__orvoxRaw_${property.name.replace(/[^\w$]/g, "_")}`;
-    const body: string[] = [];
-
-    if (inner.kind === "string") {
-      if (inner.min !== undefined) {
-        body.push(`if (${raw}.length < ${inner.min}) ${invalid(property.name, "min_length", `Expected at least ${inner.min} character${inner.min === 1 ? "" : "s"}.`)}`);
-      }
-      if (inner.max !== undefined) {
-        body.push(`if (${raw}.length > ${inner.max}) ${invalid(property.name, "max_length", `Expected at most ${inner.max} character${inner.max === 1 ? "" : "s"}.`)}`);
-      }
-      body.push(`${accumulator}[${JSON.stringify(property.name)}] = ${raw};`);
-    } else if (inner.kind === "integer") {
-      const number = `${raw}_n`;
-      body.push(`const ${number} = Number(${raw});`);
-      body.push(`if (${raw}.trim() === "" || !Number.isInteger(${number})) ${invalid(property.name, "invalid_type", "Expected an integer.")}`);
-      if (inner.min !== undefined) body.push(`if (${number} < ${inner.min}) ${invalid(property.name, "min_value", `Expected a value greater than or equal to ${inner.min}.`)}`);
-      if (inner.max !== undefined) body.push(`if (${number} > ${inner.max}) ${invalid(property.name, "max_value", `Expected a value less than or equal to ${inner.max}.`)}`);
-      body.push(`${accumulator}[${JSON.stringify(property.name)}] = ${number};`);
-    } else if (inner.kind === "number") {
-      const number = `${raw}_n`;
-      body.push(`const ${number} = Number(${raw});`);
-      body.push(`if (${raw}.trim() === "" || !Number.isFinite(${number})) ${invalid(property.name, "invalid_type", "Expected a number.")}`);
-      if (inner.min !== undefined) body.push(`if (${number} < ${inner.min}) ${invalid(property.name, "min_value", `Expected a value greater than or equal to ${inner.min}.`)}`);
-      if (inner.max !== undefined) body.push(`if (${number} > ${inner.max}) ${invalid(property.name, "max_value", `Expected a value less than or equal to ${inner.max}.`)}`);
-      body.push(`${accumulator}[${JSON.stringify(property.name)}] = ${number};`);
-    } else if (inner.kind === "literal" || inner.kind === "enum") {
-      // The wire only carries strings, so each allowed value is matched by the
-      // text that would produce it and handed back as the declared type.
-      const values = inner.kind === "literal" ? [inner.value] : inner.values;
-      const arms = values.map(value => `${raw} === ${JSON.stringify(String(value))}`);
-      const named = values.map(value => JSON.stringify(value));
-      body.push(`if (!(${arms.join(" || ")})) ${invalid(
-        property.name,
-        "invalid_value",
-        values.length === 1 ? `Expected ${named[0]}.` : `Expected one of ${named.join(", ")}.`,
-      )}`);
-      const mapped = values
-        .map(value => `${raw} === ${JSON.stringify(String(value))} ? ${JSON.stringify(value)}`)
-        .join(" : ");
-      body.push(`${accumulator}[${JSON.stringify(property.name)}] = ${mapped} : ${raw};`);
-    } else {
-      body.push(`if (${raw} !== "true" && ${raw} !== "false") ${invalid(property.name, "invalid_type", "Expected true or false.")}`);
-      body.push(`${accumulator}[${JSON.stringify(property.name)}] = ${raw} === "true";`);
-    }
+    const path = JSON.stringify(`$.${property.name}`);
+    const keep = (value: string) => `${accumulator}[${JSON.stringify(property.name)}] = ${value};`;
+    const body = inner.kind !== "array" ? convert(inner, raw, path, keep) : [
+      ...(inner.min === undefined ? [] : [`if (${raw}.length < ${inner.min}) ${invalid(path, "min_items", `Expected at least ${inner.min} item${inner.min === 1 ? "" : "s"}.`)}`]),
+      ...(inner.max === undefined ? [] : [`if (${raw}.length > ${inner.max}) ${invalid(path, "max_items", `Expected at most ${inner.max} item${inner.max === 1 ? "" : "s"}.`)}`]),
+      `const ${raw}_items: unknown[] = [];`,
+      `for (const [${raw}_index, ${raw}_item] of ${raw}.entries()) {`,
+      ...convert(
+        inner.items,
+        `${raw}_item`,
+        `${JSON.stringify(`$.${property.name}[`)} + ${raw}_index + "]"`,
+        value => `${raw}_items.push(${value});`,
+      ).map(line => `  ${line}`),
+      "}",
+      keep(`${raw}_items`),
+    ];
+    const absent = inner.kind === "array"
+      ? `${raw}.length === 0`
+      : `${raw} === null || ${raw} === undefined`;
 
     lines.push(`{`);
-    lines.push(`  const ${raw} = ${read(property.name)};`);
-    lines.push(`  if (${raw} === null || ${raw} === undefined) {`);
+    lines.push(`  const ${raw} = ${read(property.name, inner.kind === "array")};`);
+    lines.push(`  if (${absent}) {`);
     lines.push(property.required
-      ? `    ${invalid(property.name, "required", `Required ${label} is missing.`)}`
-      : `    /* optional */`);
+      ? `    ${invalid(path, "required", `Required ${label} is missing.`)}`
+      : property.default
+        ? `    ${keep(JSON.stringify(property.default.value))}`
+        : `    /* optional */`);
     lines.push(`  } else {`);
     lines.push(...body.map(line => `    ${line}`));
     lines.push(`  }`);
@@ -528,6 +780,8 @@ export function schemaToTypeText(schema: SchemaIR): string {
   if (schema.kind === "literal") return JSON.stringify(schema.value);
   if (schema.kind === "enum") return schema.values.map(value => JSON.stringify(value)).join(" | ");
   if (schema.kind === "optional") return `${schemaToTypeText(schema.inner)} | undefined`;
+  if (schema.kind === "nullable") return `${schemaToTypeText(schema.inner)} | null`;
+  if (schema.kind === "default") return schemaToTypeText(schema.inner);
   if (schema.kind === "union") {
     return schema.branches.map(branch => `(${schemaToTypeText(branch)})`).join(" | ");
   }
@@ -537,7 +791,7 @@ export function schemaToTypeText(schema: SchemaIR): string {
   }
   const properties = schema.properties.map(property => {
     const key = /^[A-Za-z_$][\w$]*$/.test(property.name) ? property.name : JSON.stringify(property.name);
-    return `${key}${property.required ? "" : "?"}: ${schemaToTypeText(property.schema)}`;
+    return `${key}${property.required || property.default ? "" : "?"}: ${schemaToTypeText(property.schema)}`;
   });
   return properties.length ? `{ ${properties.join("; ")} }` : "{}";
 }
