@@ -35,7 +35,8 @@ const inMemory = compileSource(source, { entryPath: "src/app.ts" });
 ```
 
 Failures throw a `CompileError` carrying a `code` — the `ORVOX_*` identifier — and
-a message naming the construct it refused.
+a message naming the construct it refused. `location` says where that is: `file`,
+`line`, `column`, and the `text` of the line.
 
 ## The pipeline
 

@@ -65,14 +65,16 @@ bun .orvox/server.generated.ts
 | `guard(fn)` | an early `return` |
 | `derive(fn)` | a named local, its type carried into the handler context |
 
-Everything must be statically readable: top-level literal declarations and inline
-handlers. The compiler refuses what it cannot see rather than guessing.
+Everything must be statically readable: top-level declarations, in this file or
+one it imports. The compiler refuses what it cannot see rather than guessing.
 
 ## Notes that save an hour
 
 - **Bodies are closed.** An undeclared property is a `400`, so `Infer<typeof Schema>` is exactly what arrives.
 - **`headers` is a plain object**, not a `Headers` instance — `headers.authorization`, not `headers.get(…)`. Only the keys you name are read off the request.
-- **`app.use()` is positional.** It covers the routes declared after it.
+- **`app.use()` is positional.** It covers the routes and sockets declared after it.
+- **Guards run before the body is read**, unless they read it themselves.
+- **`socket.data` is what the middleware derived**, on `app.ws(path, { use, message })`. A browser cannot set headers on a WebSocket, so read a cookie or the query there.
 - **Groups nest**, and middleware accumulates outward-in. Declare it in the group options; there is no `group.use()`.
 
 ## Docs

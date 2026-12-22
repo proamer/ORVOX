@@ -20,8 +20,14 @@ unless you are building on the compiler directly.
 | --- | --- |
 | `t.string({ min, max })` | a `typeof` check and a `.length` check |
 | `t.int({ min, max })` | an integer check; the bounds must be integer literals too |
+| `t.string({ pattern, format })` | a regular expression test; `format` is `email`, `uuid`, `date`, `date-time`, or `uri` |
+| `t.number({ min, max })` | a finite-number check; fractional bounds are fine |
 | `t.boolean()` | a `typeof` check |
+| `t.literal(value)` · `t.enum([…])` | a comparison |
+| `t.union(tag, […])` | a `switch` on the tag |
 | `t.optional(inner)` | a presence check — the property may be absent, not present-and-`undefined` |
+| `t.nullable(inner)` | a `null` check around the rest — the property still has to be there |
+| `t.default(inner, value)` | an assignment when the property is absent; the value is checked at build time |
 | `t.array(item, { min, max })` | an `Array.isArray` check plus per-element checks; bounds count elements |
 | `t.object({ … })` | per-property checks **plus a closed-object check** |
 
@@ -51,7 +57,7 @@ Every rejection has the same shape:
 ```
 
 Issue codes: `invalid_content_type`, `invalid_json`, `invalid_type`, `required`,
-`unknown_property`, plus the min/max cases per kind.
+`unknown_property`, `invalid_format`, plus the min/max cases per kind.
 
 ## Docs
 

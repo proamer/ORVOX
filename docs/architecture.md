@@ -5,7 +5,7 @@ app.ts → TypeScript AST → route/schema/middleware IR → specialized Bun sou
                                                └────→ OpenAPI 3.1
 ```
 
-`@orvox/core` and `@orvox/schema` are typed compile markers. `@orvox/compiler` removes their declarations, preserves application code, and emits native `Bun.serve({ routes })` handlers. Request data is materialized only when AST usage requires it; schemas become route-specific checks; middleware is flattened global → group → route.
+`@orvox/core` and `@orvox/schema` are typed compile markers. `@orvox/compiler` removes their declarations, preserves application code, and emits native `Bun.serve({ routes })` handlers. Request data is materialized only when AST usage requires it; schemas become route-specific checks; middleware is flattened global → group → route, and each part of the request is parsed just before the first thing that reads it.
 
 Static handlers with static headers remain Bun route values. Dynamic middleware becomes straight-line calls with named derived locals and guard exits, never a runtime middleware array. The fallback handles 404, 405, and OPTIONS outside matched routes, and carries the globally declared static headers so a `header()` middleware is not silently absent from unmatched or rejected requests.
 

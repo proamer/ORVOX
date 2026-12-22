@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 import { watch } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, relative, resolve } from "node:path";
 import { CompileError, compile } from "@orvox/compiler";
 
 const usage = "Usage: orvox <build|inspect|dev> [entry] [--outdir path]";
@@ -68,12 +68,16 @@ const dev = async (entry: string, outDir: string) => {
   await new Promise<void>(resolveDone => watcher.once("close", resolveDone));
 };
 
-const formatError = (error: unknown) =>
-  error instanceof CompileError
-    ? `${error.code}: ${error.message}`
-    : error instanceof Error
-      ? error.message
-      : String(error);
+const formatError = (error: unknown) => {
+  if (!(error instanceof CompileError)) return error instanceof Error ? error.message : String(error);
+  const summary = `${error.code}: ${error.message}`;
+  if (!error.location) return summary;
+  const { file, line, column, text } = error.location;
+  const gutter = `  ${line} | `;
+  // Tabs stay tabs, or the caret lands wherever the terminal's tab stops are not.
+  const indent = " ".repeat(gutter.length) + text.slice(0, column - 1).replace(/[^\t]/g, " ");
+  return `${relative(process.cwd(), file)}:${line}:${column} ${summary}\n\n${gutter}${text}\n${indent}^`;
+};
 
 async function main() {
   const { command, entry, outDir } = argumentsFor(process.argv.slice(2));

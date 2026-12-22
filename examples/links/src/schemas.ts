@@ -5,7 +5,7 @@ import { t, type Infer } from "@orvox/core";
 export const NewLink = t.union("kind", [
   t.object({
     kind: t.literal("url"),
-    target: t.string({ min: 8, max: 2048 }),
+    target: t.string({ max: 2048, format: "uri", pattern: /^https?:\/\// }),
     ttlHours: t.optional(t.int({ min: 1, max: 8760 })),
   }),
   t.object({

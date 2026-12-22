@@ -1,4 +1,4 @@
-import { orvox, t } from "@orvox/core";
+import { derive, orvox, t } from "@orvox/core";
 
 const app = orvox({ maxRequestBodySize: 1_048_576 });
 
@@ -23,9 +23,9 @@ app.get("/clips/:id", ({ params }) => {
 
 // A streamed body: the handler returns before the last chunk exists.
 app.get("/countdown", {
-  query: t.object({ from: t.optional(t.int({ min: 1, max: 20 })) }),
+  query: t.object({ from: t.default(t.int({ min: 1, max: 20 }), 3) }),
   handler: ({ query }) => {
-    let n = query.from ?? 3;
+    let n = query.from;
     return new Response(
       new ReadableStream({
         pull(controller) {
@@ -52,9 +52,11 @@ app.get("/events", () =>
     { headers: { "content-type": "text/event-stream" } },
   ));
 
+// Derived once, before the upgrade, then carried on socket.data.
 app.ws("/echo", {
+  use: derive(({ query }) => ({ name: query.name ?? "echo" })),
   open: socket => socket.send("ready"),
-  message: (socket, message) => socket.send(`echo:${message}`),
+  message: (socket, message) => socket.send(`${socket.data.name}:${message}`),
 });
 
 export default app;

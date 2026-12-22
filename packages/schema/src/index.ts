@@ -11,7 +11,15 @@ export type Infer<Value extends AnySchema> =
 
 export type Bounds = Readonly<{ min?: number; max?: number }>;
 
-export interface StringSchema extends Schema<string>, Bounds {
+export type StringFormat = "email" | "uuid" | "date" | "date-time" | "uri";
+
+export type StringOptions = Bounds & Readonly<{
+  /** A regular expression literal, flagless or `u`: OpenAPI has no room for the others. */
+  pattern?: RegExp;
+  format?: StringFormat;
+}>;
+
+export interface StringSchema extends Schema<string>, StringOptions {
   readonly kind: "string";
 }
 
@@ -51,6 +59,18 @@ export interface OptionalSchema<Inner extends AnySchema>
   extends Schema<Infer<Inner> | undefined> {
   readonly kind: "optional";
   readonly inner: Inner;
+}
+
+export interface NullableSchema<Inner extends AnySchema>
+  extends Schema<Infer<Inner> | null> {
+  readonly kind: "nullable";
+  readonly inner: Inner;
+}
+
+export interface DefaultSchema<Inner extends AnySchema> extends Schema<Infer<Inner>> {
+  readonly kind: "default";
+  readonly inner: Inner;
+  readonly value: Infer<Inner>;
 }
 
 export interface ArraySchema<Item extends AnySchema>
@@ -96,8 +116,8 @@ const bounds = (options: Bounds | undefined, fractional = false) => {
 };
 
 export const t = Object.freeze({
-  string(options?: Bounds): StringSchema {
-    return Object.freeze({ kind: "string", ...bounds(options) }) as StringSchema;
+  string(options?: StringOptions): StringSchema {
+    return Object.freeze({ kind: "string", ...options, ...bounds(options) }) as StringSchema;
   },
   int(options?: Bounds): IntegerSchema {
     return Object.freeze({ kind: "integer", ...bounds(options) }) as IntegerSchema;
@@ -139,6 +159,14 @@ export const t = Object.freeze({
   },
   optional<const Inner extends AnySchema>(inner: Inner): OptionalSchema<Inner> {
     return Object.freeze({ kind: "optional", inner }) as OptionalSchema<Inner>;
+  },
+  /** The value may be `null`. It still has to be there; see `t.optional()`. */
+  nullable<const Inner extends AnySchema>(inner: Inner): NullableSchema<Inner> {
+    return Object.freeze({ kind: "nullable", inner }) as NullableSchema<Inner>;
+  },
+  /** Fills in an object property the client left out, so the handler always has it. */
+  default<const Inner extends AnySchema>(inner: Inner, value: Infer<Inner>): DefaultSchema<Inner> {
+    return Object.freeze({ kind: "default", inner, value }) as DefaultSchema<Inner>;
   },
   array<const Item extends AnySchema>(items: Item, options?: Bounds): ArraySchema<Item> {
     return Object.freeze({ kind: "array", items, ...bounds(options) }) as ArraySchema<Item>;
